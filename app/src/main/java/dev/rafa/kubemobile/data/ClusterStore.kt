@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.rafa.kubemobile.config.CloudAuth
 import dev.rafa.kubemobile.config.ClusterProfile
 import dev.rafa.kubemobile.config.KeystoreCrypto
 import dev.rafa.kubemobile.k8s.KubeJson
@@ -65,6 +66,7 @@ class ClusterStore(private val context: Context) {
                         id = previous.id,
                         createdAt = previous.createdAt,
                         lastUsedAt = System.currentTimeMillis(),
+                        cloud = keepSecret(profile.cloud, previous.cloud),
                     )
                 } else {
                     profile.copy(
@@ -87,6 +89,17 @@ class ClusterStore(private val context: Context) {
     suspend fun update(profile: ClusterProfile) {
         mutate { list -> list.map { if (it.id == profile.id) profile else it } }
     }
+
+    /**
+     * A kubeconfig never carries the provider credential, so importing one again over a cluster
+     * that already has it must not wipe what the user typed in.
+     */
+    private fun keepSecret(incoming: CloudAuth?, stored: CloudAuth?): CloudAuth? =
+        if (incoming != null && !incoming.hasSecret && stored?.provider == incoming.provider && stored.hasSecret) {
+            incoming.withSecretOf(stored)
+        } else {
+            incoming
+        }
 
     private fun identity(profile: ClusterProfile): String =
         "${profile.server.trimEnd('/')}|${profile.contextName ?: profile.name}"

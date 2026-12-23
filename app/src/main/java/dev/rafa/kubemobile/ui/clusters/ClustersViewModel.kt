@@ -5,13 +5,18 @@ import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.rafa.kubemobile.config.CloudAuth
 import dev.rafa.kubemobile.config.ClusterProfile
 import dev.rafa.kubemobile.config.KubeconfigParser
+import dev.rafa.kubemobile.data.runCatchingCancellable
+import dev.rafa.kubemobile.k8s.cloud.Cloud
+import dev.rafa.kubemobile.k8s.cloud.CloudTokens
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.UiError
 import dev.rafa.kubemobile.ui.hostPort
 import dev.rafa.kubemobile.ui.toUiError
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,6 +57,14 @@ class ClustersViewModel(
 
     private val _connect = MutableStateFlow<ConnectState>(ConnectState.Idle)
     val connect: StateFlow<ConnectState> = _connect.asStateFlow()
+
+    private val _cloud = MutableStateFlow(CloudSearch())
+    val cloud: StateFlow<CloudSearch> = _cloud.asStateFlow()
+
+    private val _credential = MutableStateFlow(CredentialSave())
+    val credential: StateFlow<CredentialSave> = _credential.asStateFlow()
+
+    private var cloudJob: Job? = null
 
     val profiles: StateFlow<List<ClusterProfile>> = app.profiles
     val activeId: StateFlow<String?> = app.activeId
@@ -192,11 +205,144 @@ class ClustersViewModel(
         }
     }
 
-    fun addManual(profile: ClusterProfile, onDone: () -> Unit) {
+    /** Saves a typed-in cluster. A failure goes to [onFailed], since the form covers the snackbar. */
+    fun addManual(profile: ClusterProfile, onFailed: (String) -> Unit, onDone: () -> Unit) {
         viewModelScope.launch {
             runCatching { app.upsert(listOf(profile)) }
                 .onSuccess { onDone() }
-                .onFailure { app.notify(it.shortMessageOrNull()) }
+                .onFailure { onFailed(it.shortMessageOrNull()) }
+        }
+    }
+
+    /* --------------------------------------------------------------------------------------- */
+    /* Cloud providers                                                                          */
+    /* --------------------------------------------------------------------------------------- */
+
+    /** Asks the provider which clusters [auth] can see. */
+    fun findCloudClusters(auth: CloudAuth) {
+        cloudJob?.cancel()
+        _cloud.value = CloudSearch(busy = true)
+        cloudJob = viewModelScope.launch {
+            val stored = app.profiles.value.mapNotNull { it.cloud }
+            _cloud.value = runCatchingCancellable {
+                withContext(Dispatchers.IO) { Cloud.backend(auth.provider).clusters(auth, CloudTokens.http) }
+            }.fold(
+                onSuccess = { clusters ->
+                    CloudSearch(
+                        found = clusters.sortedBy { it.name.lowercase() }.map { cluster ->
+                            val known = stored.any { it.sameClusterAs(cluster.auth) }
+                            CloudCandidate(cluster, selected = !known, alreadyAdded = known)
+                        },
+                    )
+                },
+                onFailure = { CloudSearch(error = it.shortMessageOrNull()) },
+            )
+        }
+    }
+
+    fun toggleCloudCluster(id: String) {
+        val found = _cloud.value.found ?: return
+        _cloud.value = _cloud.value.copy(
+            found = found.map { if (it.cluster.id == id) it.copy(selected = !it.selected) else it },
+        )
+    }
+
+    /** Back to the credential form, or closed: either way the answer on screen is dropped. */
+    fun resetCloud() {
+        cloudJob?.cancel()
+        _cloud.value = CloudSearch()
+    }
+
+    /**
+     * Stores the ticked clusters. Each is first completed at its provider, because some lists
+     * leave out the endpoint or the CA; one that still has no endpoint is being created and is
+     * named in the error rather than stored as a cluster that cannot be reached.
+     */
+    fun addCloudClusters(onDone: (Int) -> Unit) {
+        val search = _cloud.value
+        val chosen = search.found?.filter { it.selected }?.map { it.cluster }.orEmpty()
+        if (chosen.isEmpty() || search.busy) return
+        _cloud.value = search.copy(busy = true, error = null)
+        cloudJob = viewModelScope.launch {
+            runCatchingCancellable {
+                val resolved = withContext(Dispatchers.IO) {
+                    chosen.map { Cloud.backend(it.provider).resolve(it, CloudTokens.http) }
+                }
+                resolved.firstOrNull { it.server.isBlank() }?.let { pending ->
+                    throw IllegalStateException(
+                        application.getString(dev.rafa.kubemobile.R.string.cloud_no_endpoint, pending.name),
+                    )
+                }
+                val now = System.currentTimeMillis()
+                val incoming = resolved.map { Cloud.profile(it, UUID.randomUUID().toString(), now) }
+                app.upsert(disambiguateNames(incoming, app.profiles.value))
+            }.onSuccess { saved ->
+                _cloud.value = CloudSearch()
+                onDone(saved.size)
+            }.onFailure {
+                _cloud.value = search.copy(busy = false, error = it.shortMessageOrNull())
+            }
+        }
+    }
+
+    fun resetCredential() {
+        _credential.value = CredentialSave()
+    }
+
+    /** Other clusters of the same provider that still wait for the credential [profile] is about to get. */
+    fun waitingForSameCredential(profile: ClusterProfile): List<ClusterProfile> =
+        app.profiles.value.filter {
+            it.id != profile.id && it.needsCloudSecret && it.cloud?.provider == profile.cloud?.provider
+        }
+
+    /**
+     * Puts [entered] on [profile], and on the others still waiting when [alsoOthers] is set. The
+     * credential is tried against the provider first, so a mistyped key is caught in the form
+     * where it can be corrected, not later as a failed connection.
+     */
+    fun saveCloudCredential(profile: ClusterProfile, entered: CloudAuth, alsoOthers: Boolean, onDone: (Int) -> Unit) {
+        val known = profile.cloud ?: return
+        if (_credential.value.busy) return
+        _credential.value = CredentialSave(busy = true)
+        viewModelScope.launch {
+            runCatchingCancellable {
+                val bound = known.withSecretOf(entered)
+                withContext(Dispatchers.IO) { Cloud.backend(bound.provider).token(bound, CloudTokens.http) }
+                val targets = listOf(profile) + if (alsoOthers) waitingForSameCredential(profile) else emptyList()
+                targets.forEach { target ->
+                    val auth = target.cloud ?: return@forEach
+                    app.update(target.copy(cloud = auth.withSecretOf(entered)))
+                }
+                targets.size
+            }.onSuccess { count ->
+                _credential.value = CredentialSave()
+                onDone(count)
+            }.onFailure {
+                _credential.value = CredentialSave(error = it.shortMessageOrNull())
+            }
+        }
+    }
+
+    /** Reads a small text file the user picked (a service account key). Null when it cannot be read. */
+    fun readText(uri: Uri, onRead: (String?) -> Unit) {
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    application.contentResolver.openInputStream(uri)?.use { stream ->
+                        // One byte more than allowed, so a file that is too large is told apart
+                        // from one that just fits without reading the rest of it.
+                        val buffer = ByteArray(MAX_KEY_FILE_BYTES + 1)
+                        var filled = 0
+                        while (filled < buffer.size) {
+                            val read = stream.read(buffer, filled, buffer.size - filled)
+                            if (read < 0) break
+                            filled += read
+                        }
+                        if (filled > MAX_KEY_FILE_BYTES) null else String(buffer, 0, filled, Charsets.UTF_8)
+                    }
+                }.getOrNull()
+            }
+            onRead(text?.takeIf { it.isNotBlank() })
         }
     }
 
@@ -246,5 +392,8 @@ class ClustersViewModel(
     companion object {
         private const val KEY_PENDING_URI = "pendingImportUri"
         private const val KEY_IMPORT_LABEL = "importLabel"
+
+        /** A service account key is about 2 KB; anything far beyond that is the wrong file. */
+        private const val MAX_KEY_FILE_BYTES = 64 * 1024
     }
 }

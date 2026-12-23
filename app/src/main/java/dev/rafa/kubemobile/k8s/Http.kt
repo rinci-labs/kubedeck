@@ -11,6 +11,8 @@ import okhttp3.Credentials
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import dev.rafa.kubemobile.k8s.cloud.CloudTokens
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -72,6 +74,8 @@ class KubeConnection(val profile: ClusterProfile, clientFactory: ClientFactory) 
     }
 
     private fun authenticated(request: Request.Builder): Request.Builder = when {
+        // A managed cluster's token is short-lived and fetched on demand; the client adds it.
+        profile.cloud != null -> request
         !profile.token.isNullOrBlank() -> request.header("Authorization", "Bearer ${profile.token}")
         !profile.username.isNullOrBlank() ->
             request.header("Authorization", Credentials.basic(profile.username, profile.password ?: ""))
@@ -176,7 +180,25 @@ class ClientFactory {
         append(profile.clientCertPem?.hashCode() ?: 0).append('|')
         append(profile.clientKeyPem?.hashCode() ?: 0).append('|')
         append(profile.proxyUrl.orEmpty()).append('|')
-        append(profile.tlsServerName.orEmpty())
+        append(profile.tlsServerName.orEmpty()).append('|')
+        append(profile.cloud?.hashCode() ?: 0)
+    }
+
+    /**
+     * Signs every request to a managed cluster, websocket upgrades included, with the token its
+     * provider handed out, fetching a new one when the last has lapsed. A 401 means the server
+     * stopped accepting it early (a rotated credential, a clock that is off): the token is dropped
+     * and the request sent once more with a new one.
+     */
+    private fun cloudSignIn(profile: ClusterProfile) = Interceptor { chain ->
+        val first = CloudTokens.bearer(profile)
+        val response = chain.proceed(chain.request().newBuilder().header("Authorization", "Bearer $first").build())
+        if (response.code != 401) return@Interceptor response
+        CloudTokens.rejected(profile, first)
+        val second = CloudTokens.bearer(profile)
+        if (second == first) return@Interceptor response
+        response.close()
+        chain.proceed(chain.request().newBuilder().header("Authorization", "Bearer $second").build())
     }
 
     @Synchronized
@@ -194,6 +216,7 @@ class ClientFactory {
             .readTimeout(if (streaming) 0 else 90, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .pingInterval(if (streaming) 30 else 0, TimeUnit.SECONDS)
+        if (profile.cloud != null) builder.addInterceptor(cloudSignIn(profile))
 
         val trustManager = when {
             profile.insecureSkipTlsVerify -> Pem.insecureTrustManager()

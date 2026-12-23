@@ -46,7 +46,7 @@ object KubeconfigParser {
             }
 
             val user = body.str("user")?.let { users[it] }
-            val auth = readAuth(user, baseDir, warnings, contextName)
+            val auth = readAuth(user, baseDir, warnings, contextName, server)
 
             val caData = cluster.str("certificate-authority-data")?.let { decodeText(it) }
                 ?: cluster.str("certificate-authority")?.let { readFile(it, baseDir, warnings) }
@@ -69,6 +69,7 @@ object KubeconfigParser {
                 authProvider = auth.provider,
                 execCommand = auth.execCommand,
                 execArgs = auth.execArgs,
+                cloud = auth.cloud,
                 source = ClusterProfile.SOURCE_IMPORT,
                 createdAt = System.currentTimeMillis(),
             )
@@ -87,6 +88,7 @@ object KubeconfigParser {
         val provider: String? = null,
         val execCommand: String? = null,
         val execArgs: List<String> = emptyList(),
+        val cloud: CloudAuth? = null,
     )
 
     private fun readAuth(
@@ -94,6 +96,7 @@ object KubeconfigParser {
         baseDir: File?,
         warnings: MutableList<String>,
         contextName: String,
+        server: String,
     ): Auth {
         if (user == null) return Auth()
 
@@ -108,7 +111,16 @@ object KubeconfigParser {
 
         val provider = user.objAt("auth-provider")?.str("name")
         val exec = user.objAt("exec")
-        if (exec != null) {
+        val execArgs = exec?.arrayAt("args")?.mapNotNull { it.toString().trim('"') }.orEmpty()
+        // A static credential in the same user entry wins, as it does for kubectl's own order of
+        // preference; the cloud sign-in is only for a context that has nothing else.
+        val static = token != null || (cert != null && key != null)
+        val cloud = exec?.takeIf { !static }?.let { ExecPlugins.recognise(it.str("command"), execArgs, server) }
+        if (exec != null && cloud != null) {
+            warnings += "Context \"$contextName\" signs in through ${cloud.provider.tool}. " +
+                "KubeDeck asks ${cloud.provider.label} for the token itself: add your " +
+                "${cloud.provider.label} credential after importing."
+        } else if (exec != null && !static) {
             warnings += "Context \"$contextName\" uses the exec credential plugin " +
                 "\"${exec.str("command")}\", which cannot run on Android. " +
                 "Paste a token manually or use a kubeconfig with a static credential."
@@ -126,7 +138,8 @@ object KubeconfigParser {
             clientKey = key?.takeIf { it.isNotBlank() },
             provider = provider,
             execCommand = exec?.str("command"),
-            execArgs = exec?.arrayAt("args")?.mapNotNull { it.toString().trim('"') }.orEmpty(),
+            execArgs = execArgs,
+            cloud = cloud,
         )
     }
 
