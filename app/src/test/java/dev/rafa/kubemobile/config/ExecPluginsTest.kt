@@ -44,7 +44,6 @@ class ExecPluginsTest {
         val azure = ExecPlugins.recognise("kubelogin", listOf("get-token", "--environment", "AzurePublicCloud", "--server-id", "6dae42f8-4368-4678-94ff-3960e28e3630", "--client-id", "80faf920", "--tenant-id", "11111111-2222", "--login", "devicecode"), "")!!
         assertEquals(CloudProvider.AZURE, azure.provider)
         assertEquals("11111111-2222", azure.tenantId)
-        assertEquals(CloudAuth.AKS_SERVER_ID, azure.serverId)
         // The client id in the file is the one for interactive sign-in, not the service principal's.
         assertNull(azure.clientId)
         assertEquals(listOf("Client ID", "Client secret"), azure.missing)

@@ -226,10 +226,12 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
     // Without a live session this must still be the cluster the user chose, not whichever is
     // stored first: the switches and "Remove cluster" below act on it.
     val activeId by app.activeId.collectAsStateWithLifecycle()
-    val profile: ClusterProfile? = (sessionState as? SessionState.Ready)?.session?.profile
-        ?: profiles.firstOrNull { it.id == activeId }
-        ?: profiles.firstOrNull()
     val session = (sessionState as? SessionState.Ready)?.session
+    // The stored copy, also while connected: the session holds the profile as it was when it
+    // connected, and writing that back from a switch here would undo a later rename.
+    val profile: ClusterProfile? = profiles.firstOrNull { it.id == (session?.profile?.id ?: activeId) }
+        ?: session?.profile
+        ?: profiles.firstOrNull()
 
     // List rows inside section cards sit on the card's own surface
     // instead of painting a different-coloured band across it.

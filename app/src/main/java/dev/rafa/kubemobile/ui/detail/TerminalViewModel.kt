@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.rafa.kubemobile.R
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.Exec
 import dev.rafa.kubemobile.k8s.ExecOutput
 import dev.rafa.kubemobile.k8s.ExecSession
@@ -12,15 +13,26 @@ import dev.rafa.kubemobile.k8s.str
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.UiError
 import dev.rafa.kubemobile.ui.toUiError
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
 /** Scrollback kept in memory; beyond this the oldest lines are dropped. */
 const val TERMINAL_SCROLLBACK = 2000
+
+/** How often output reaches the screen while the shell is printing. */
+private const val PUBLISH_INTERVAL_MILLIS = 50L
+
+/** Output chunks that may wait for the next screen update before the session is held back. */
+private const val PENDING_OUTPUT_CHUNKS = 256
 
 val SHELL_OPTIONS = listOf("/bin/sh", "/bin/bash", "/bin/ash")
 
@@ -35,7 +47,18 @@ data class TerminalUiState(
     val shell: String = SHELL_OPTIONS.first(),
     val tty: Boolean = true,
     val error: UiError? = null,
+    /** The command line of the session the server accepted; blank until it accepts one. */
     val banner: String = "",
+)
+
+/**
+ * Everything a session has shown so far: the whole scrollback, and how the session ended if it
+ * did. Each frame replaces the one before it, so a screen that is behind can skip to the newest.
+ */
+private class TerminalFrame(
+    val lines: List<String>,
+    val failure: String?,
+    val closed: Boolean,
 )
 
 class TerminalViewModel(
@@ -47,12 +70,17 @@ class TerminalViewModel(
     val state: StateFlow<TerminalUiState> = _state.asStateFlow()
 
     private var session: ExecSession? = null
+    private var connectJob: Job? = null
     private var collectJob: Job? = null
     private var namespace: String = ""
     private var pod: String = ""
 
     fun start(namespace: String, pod: String, initialContainer: String?) {
-        if (this.namespace == namespace && this.pod == pod && session != null) return
+        // Once a session was asked for, only the user starts another: showing the screen again
+        // (a rotation, say) must neither open a second shell while the first is still connecting
+        // nor wipe the transcript of one that has ended.
+        val sameTarget = this.namespace == namespace && this.pod == pod
+        if (sameTarget && _state.value.status != TerminalStatus.IDLE) return
         this.namespace = namespace
         this.pod = pod
         _state.value = _state.value.copy(
@@ -83,7 +111,12 @@ class TerminalViewModel(
 
     fun connect() {
         val current = app.session ?: run {
-            _state.value = _state.value.copy(status = TerminalStatus.FAILED, error = missingCluster())
+            _state.value = _state.value.copy(
+                status = TerminalStatus.FAILED,
+                error = missingCluster(),
+                lines = emptyList(),
+                banner = "",
+            )
             return
         }
         close(reason = null)
@@ -91,12 +124,15 @@ class TerminalViewModel(
             status = TerminalStatus.CONNECTING,
             error = null,
             lines = emptyList(),
+            banner = "",
         )
         val container = _state.value.container
         val shell = _state.value.shell
         val tty = _state.value.tty
-        viewModelScope.launch {
-            runCatching {
+        // Kept so that leaving, or asking for another session, cancels the attempt; `Exec.start`
+        // then closes the socket it was waiting on.
+        connectJob = viewModelScope.launch {
+            runCatchingCancellable {
                 Exec.start(
                     connection = current.connection,
                     namespace = namespace,
@@ -129,44 +165,58 @@ class TerminalViewModel(
     private fun collect(created: ExecSession) {
         collectJob?.cancel()
         collectJob = viewModelScope.launch {
-            created.output.collect { output ->
-                when (output) {
-                    is ExecOutput.Stdout -> append(output.text)
-                    is ExecOutput.Stderr -> append(output.text)
-                    is ExecOutput.Failure -> _state.value = _state.value.copy(
+            frames(created.output).collect { frame ->
+                val current = _state.value
+                _state.value = when {
+                    frame.failure != null -> current.copy(
+                        lines = frame.lines,
                         status = TerminalStatus.FAILED,
-                        error = UiError(
-                            R.string.error_generic_title,
-                            output.message,
-                            output.message,
-                        ),
-                        lines = appendText(_state.value.lines, output.message),
+                        error = UiError(R.string.error_generic_title, frame.failure, frame.failure),
                     )
 
-                    ExecOutput.Closed -> if (_state.value.status == TerminalStatus.OPEN) {
-                        _state.value = _state.value.copy(status = TerminalStatus.CLOSED)
-                    }
+                    frame.closed && current.status == TerminalStatus.OPEN -> current.copy(
+                        lines = frame.lines,
+                        status = TerminalStatus.CLOSED,
+                    )
+
+                    else -> current.copy(lines = frame.lines)
                 }
             }
         }
     }
 
-    private fun append(text: String) {
-        if (text.isEmpty()) return
-        _state.value = _state.value.copy(lines = appendText(_state.value.lines, text))
-    }
+    /**
+     * Turns a session's output into scrollback, away from the main thread: chunks are gathered for
+     * a moment, split into lines, and the scrollback is copied once per batch rather than once per
+     * chunk. The session is read at the pace this keeps up with, so a large `cat` loses nothing.
+     */
+    private fun frames(output: Flow<ExecOutput>): Flow<TerminalFrame> = flow {
+        val scrollback = TerminalScrollback(TERMINAL_SCROLLBACK)
+        var failure: String? = null
+        var closed = false
+        output.batched(PUBLISH_INTERVAL_MILLIS, PENDING_OUTPUT_CHUNKS).collect { batch ->
+            batch.forEach { chunk ->
+                when (chunk) {
+                    is ExecOutput.Stdout -> scrollback.append(chunk.text)
+                    is ExecOutput.Stderr -> scrollback.append(chunk.text)
+                    is ExecOutput.Failure -> {
+                        failure = chunk.message
+                        // After output, the reason goes under it on a line of its own, not glued
+                        // to the prompt the shell left open. With no output there is nothing to
+                        // read back, and the screen shows the reason in its empty state instead.
+                        if (!scrollback.isEmpty) {
+                            scrollback.append(if (scrollback.opensLine) chunk.message else "\n${chunk.message}")
+                        }
+                    }
 
-    /** Terminal output arrives as arbitrary chunks, so it is split on newlines for the list. */
-    private fun appendText(existing: List<String>, chunk: String): List<String> {
-        val parts = (existing.lastOrNull().orEmpty() + chunk).split("\n")
-        val head = existing.dropLast(if (existing.isEmpty()) 0 else 1)
-        val combined = head + parts
-        return if (combined.size > TERMINAL_SCROLLBACK) {
-            combined.takeLast(TERMINAL_SCROLLBACK)
-        } else {
-            combined
+                    ExecOutput.Closed -> closed = true
+                }
+            }
+            // A session that has printed nothing has no lines, not one empty line: the screen
+            // tells the two apart.
+            emit(TerminalFrame(if (scrollback.isEmpty) emptyList() else scrollback.lines(), failure, closed))
         }
-    }
+    }.flowOn(Dispatchers.Default).conflate()
 
     fun setInput(value: String) {
         _state.value = _state.value.copy(pendingInput = value)
@@ -221,14 +271,16 @@ class TerminalViewModel(
     }
 
     private fun close(reason: String?) {
-        runCatching { session?.close() }
-        session = null
+        connectJob?.cancel()
+        connectJob = null
         collectJob?.cancel()
         collectJob = null
+        runCatching { session?.close() }
+        session = null
         if (reason != null) {
             _state.value = _state.value.copy(
                 status = TerminalStatus.CLOSED,
-                lines = appendText(_state.value.lines, "\n$reason\n"),
+                lines = _state.value.lines + reason,
             )
         }
     }

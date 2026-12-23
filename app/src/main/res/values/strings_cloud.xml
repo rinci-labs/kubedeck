@@ -36,7 +36,7 @@
     <string name="cloud_add_credential">Add credential</string>
     <string name="cloud_update_credential">Update credential</string>
     <string name="cloud_credential_title">%1$s credential</string>
-    <string name="cloud_credential_body">The kubeconfig for %1$s signs in by running %2$s, which a phone cannot do. KubeDeck asks the provider for the token itself and needs your credential for that. It is stored encrypted on this device and sent only to the provider.</string>
+    <string name="cloud_credential_body">The kubeconfig for %1$s signs in by running %2$s, which a phone cannot do. KubeDeck asks the provider for the token itself and needs your credential for that. The cluster\'s address is first checked against the clusters this credential can see. The credential is stored encrypted on this device and sent only to the provider.</string>
     <string name="cloud_credential_failed">The credential did not work</string>
     <string name="cloud_credential_save">Save credential</string>
     <plurals name="cloud_credential_others">

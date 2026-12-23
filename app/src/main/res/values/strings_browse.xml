@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shared rows and states. -->
+    <string name="value_show_all">Show all</string>
+    <string name="value_show_less">Show less</string>
+    <string name="state_refresh_failed">Could not refresh. This is the last result.</string>
+
+    <!-- Browse. -->
+    <plurals name="browse_namespace_count">
+        <item quantity="one">%1$d namespace</item>
+        <item quantity="other">%1$d namespaces</item>
+    </plurals>
+    <plurals name="browse_group_kind_count">
+        <item quantity="one">%1$d kind</item>
+        <item quantity="other">%1$d kinds</item>
+    </plurals>
+
+    <!-- Resource list. -->
+    <plurals name="list_object_count">
+        <item quantity="one">%1$d object</item>
+        <item quantity="other">%1$d objects</item>
+    </plurals>
+    <string name="list_truncated" formatted="false">First %1$d shown</string>
+    <string name="list_create_failed">Not created</string>
+
+    <!-- Events. -->
+    <plurals name="events_count">
+        <item quantity="one">%1$d event</item>
+        <item quantity="other">%1$d events</item>
+    </plurals>
+    <string name="events_filter_all">All</string>
+    <string name="events_filter_warnings">Warnings</string>
+    <string name="events_group_by_object">Group by object</string>
+    <string name="events_capped_title" formatted="false">First %1$d events shown</string>
+    <string name="events_capped_body">The cluster has more, and it does not send the newest first. Choose a namespace or Warnings to see all of a smaller set.</string>
+</resources>

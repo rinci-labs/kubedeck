@@ -1,31 +1,29 @@
 package dev.rafa.kubemobile.ui.browse
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -33,16 +31,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -52,12 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -66,30 +61,43 @@ import androidx.navigation.NavController
 import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.k8s.ApiResource
 import dev.rafa.kubemobile.k8s.ResourceUsage
-import dev.rafa.kubemobile.k8s.str
-import dev.rafa.kubemobile.ops.Status
-import dev.rafa.kubemobile.ui.KubeShapes
-import dev.rafa.kubemobile.ui.Spacing
-import dev.rafa.kubemobile.ui.cardGutter
-import dev.rafa.kubemobile.ui.ListBottomPadding
+import dev.rafa.kubemobile.ops.ResourceHealth
 import dev.rafa.kubemobile.ui.ALL_NAMESPACES
 import dev.rafa.kubemobile.ui.AppViewModel
+import dev.rafa.kubemobile.ui.KubeShapes
+import dev.rafa.kubemobile.ui.ListBottomPadding
+import dev.rafa.kubemobile.ui.ListBottomPaddingWithFab
+import dev.rafa.kubemobile.ui.NO_NAMESPACE
 import dev.rafa.kubemobile.ui.Routes
+import dev.rafa.kubemobile.ui.SessionState
+import dev.rafa.kubemobile.ui.Spacing
+import dev.rafa.kubemobile.ui.UiError
+import dev.rafa.kubemobile.ui.cardGutter
+import dev.rafa.kubemobile.ui.components.ActionSheet
+import dev.rafa.kubemobile.ui.components.BottomBarScreen
 import dev.rafa.kubemobile.ui.components.ConfirmDeleteDialog
+import dev.rafa.kubemobile.ui.components.ConnectionGate
+import dev.rafa.kubemobile.ui.components.DetailTopBar
 import dev.rafa.kubemobile.ui.components.EmptyState
 import dev.rafa.kubemobile.ui.components.ErrorState
 import dev.rafa.kubemobile.ui.components.HealthChip
+import dev.rafa.kubemobile.ui.components.InlineBanner
 import dev.rafa.kubemobile.ui.components.LoadingState
+import dev.rafa.kubemobile.ui.components.MenuAction
+import dev.rafa.kubemobile.ui.components.NamespaceChip
+import dev.rafa.kubemobile.ui.components.NamespaceSheet
 import dev.rafa.kubemobile.ui.components.RowCard
 import dev.rafa.kubemobile.ui.components.SearchField
 import dev.rafa.kubemobile.ui.components.SecondaryText
 import dev.rafa.kubemobile.ui.components.softFieldColors
-import dev.rafa.kubemobile.ops.ResourceHealth
 import dev.rafa.kubemobile.ui.humanAge
-import dev.rafa.kubemobile.ui.usageLabel
+import dev.rafa.kubemobile.ui.namespaceLabel
+import dev.rafa.kubemobile.ui.navigateToTop
 import dev.rafa.kubemobile.ui.parseResourceKey
 import dev.rafa.kubemobile.ui.screenViewModel
+import dev.rafa.kubemobile.ui.shortMessage
 import dev.rafa.kubemobile.ui.toneColors
+import dev.rafa.kubemobile.ui.usageLabel
 
 /** Kinds whose rows offer a scale action, and the confirm dialog that goes with it. */
 private val SCALABLE = setOf("Deployment", "StatefulSet", "ReplicaSet", "ReplicationController")
@@ -110,7 +118,7 @@ fun ResourceListScreen(
     val ref = remember(resourceKey) { parseResourceKey(resourceKey) }
     if (ref == null) {
         ErrorState(
-            error = dev.rafa.kubemobile.ui.UiError(
+            error = UiError(
                 R.string.error_generic_title,
                 "Unrecognised resource key \"$resourceKey\"",
                 null,
@@ -124,12 +132,15 @@ fun ResourceListScreen(
     val namespace by vm.namespace.collectAsStateWithLifecycle()
     val search by vm.search.collectAsStateWithLifecycle()
     val selector by vm.selector.collectAsStateWithLifecycle()
+    val createYaml by vm.createYaml.collectAsStateWithLifecycle()
     val namespaces by app.namespaces.collectAsStateWithLifecycle()
     val sessionState by app.sessionState.collectAsStateWithLifecycle()
+    val connected = sessionState is SessionState.Ready
 
     var namespaceSheet by remember { mutableStateOf(false) }
     var selectorOpen by remember { mutableStateOf(false) }
     var createOpen by remember { mutableStateOf(false) }
+    var createError by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<ResourceRow?>(null) }
     var pendingScale by remember { mutableStateOf<ResourceRow?>(null) }
     var restartTarget by remember { mutableStateOf<ResourceRow?>(null) }
@@ -138,46 +149,20 @@ fun ResourceListScreen(
     val resource = state.resource ?: ref.resolve(app.catalog)
     val resourceLabel = resource?.kind ?: ref.kind
     val namespaced = resource?.namespaced == true
+    val canCreate = connected && resource?.supports("create") == true
 
+    // Keyed on the session as well as the route: the list loads when a connection arrives after
+    // the screen (a restored app), and `start` starts over when the cluster behind it changed.
     LaunchedEffect(ref.key, sessionState) {
-        if (app.session != null) vm.start(ref)
+        if (connected) vm.start(ref)
     }
 
-    Scaffold(
+    BottomBarScreen(
         topBar = {
-            TopAppBar(
-                // Single line: the bar's height is fixed, so a stacked title would be clamped and
-                // would not scale with the system font setting. Scope and count live in the content
-                // header below, where they have room.
-                title = {
-                    Text(text = resourceLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                },
-                scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.action_back),
-                        )
-                    }
-                },
+            DetailTopBar(
+                title = resourceLabel,
+                onBack = { navController.popBackStack() },
                 actions = {
-                    if (namespaced) {
-                        // One obvious namespace control, anchored to the bar, with a filter inside.
-                        TextButton(onClick = { namespaceSheet = true }) {
-                            Icon(
-                                imageVector = Icons.Filled.UnfoldMore,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.size(Spacing.TightGap))
-                            Text(
-                                text = namespace ?: stringResource(R.string.list_all),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
                     IconButton(onClick = { selectorOpen = !selectorOpen }) {
                         Icon(
                             imageVector = Icons.Filled.FilterList,
@@ -199,12 +184,13 @@ fun ResourceListScreen(
             )
         },
         floatingActionButton = {
-            if (resource?.supports("create") == true) {
+            if (canCreate) {
                 ExtendedFloatingActionButton(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     onClick = {
                         vm.createTemplate()
+                        createError = null
                         createOpen = true
                     },
                     icon = { Icon(Icons.Filled.Add, contentDescription = null) },
@@ -213,41 +199,71 @@ fun ResourceListScreen(
             }
         },
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
+        // Why there is no data comes before any claim about the data: without a session an empty
+        // row list means "not connected", never "no objects".
+        if (!connected) {
+            Box(Modifier.padding(padding).fillMaxSize()) {
+                ConnectionGate(
+                    state = sessionState,
+                    onRetry = { app.connectInBackground(it) },
+                    onGoToClusters = { navController.navigateToTop(Routes.CLUSTERS) },
+                )
+            }
+        } else Column(Modifier.padding(padding).fillMaxSize()) {
             // Scope and count, spelled out where they can breathe: the reader always knows which
             // namespace the rows belong to and how many there are.
-            SecondaryText(
-                text = listOfNotNull(
-                    if (namespaced) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = Spacing.ScreenPadding,
+                        end = Spacing.ScreenPadding,
+                        top = Spacing.TopBarToContent,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (namespaced) {
+                    // Bounded by what the count leaves, so a long namespace ends in an ellipsis
+                    // instead of pushing the count off the row.
+                    NamespaceChip(
+                        label = namespaceLabel(namespace),
+                        onClick = { namespaceSheet = true },
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.size(Spacing.ItemGap))
+                }
+                SecondaryText(
+                    text = listOfNotNull(
+                        if (namespaced) null else stringResource(R.string.label_cluster_scoped),
+                        // When a name filter is active the header reports the visible subset, so
+                        // the count always describes what is actually on screen.
                         when {
-                            state.partial -> stringResource(R.string.list_scope_all)
-                            namespace == null || namespace == ALL_NAMESPACES ->
-                                stringResource(R.string.label_all_namespaces)
+                            search.isNotBlank() && state.rows.size != state.total ->
+                                stringResource(R.string.list_scope_count, state.rows.size, state.total)
 
-                            else -> namespace
-                        }
-                    } else {
-                        stringResource(R.string.label_cluster_scoped)
-                    },
-                    // When a name filter is active the header reports the visible subset, so the
-                    // count always describes what is actually on screen.
-                    when {
-                        search.isNotBlank() && state.rows.size != state.total ->
-                            stringResource(R.string.list_scope_count, state.rows.size, state.total)
+                            state.total > 0 ->
+                                pluralStringResource(R.plurals.list_object_count, state.total, state.total)
 
-                        state.total > 0 -> stringResource(R.string.label_count, state.total)
-                        else -> null
-                    },
-                    if (state.truncated) stringResource(R.string.state_loading_more) else null,
-                ).joinToString(" · "),
-                modifier = Modifier.padding(start = Spacing.RowPadding, end = Spacing.RowPadding, top = Spacing.RowVertical),
-                maxLines = 1,
-            )
+                            else -> null
+                        },
+                        // Nothing more is on its way: one page is read, and this says so.
+                        if (state.truncated) {
+                            stringResource(R.string.list_truncated, ResourceListViewModel.PAGE_LIMIT)
+                        } else {
+                            null
+                        },
+                    ).joinToString(" · "),
+                    maxLines = 1,
+                )
+            }
             SearchField(
                 value = search,
                 onValueChange = vm::setSearch,
                 placeholder = stringResource(R.string.list_search_hint),
-                modifier = Modifier.cardGutter(),
+                modifier = Modifier.padding(
+                    horizontal = Spacing.ScreenPadding,
+                    vertical = Spacing.ItemGap,
+                ),
             )
 
             if (selectorOpen) {
@@ -280,18 +296,31 @@ fun ResourceListScreen(
                     tone = ResourceHealth.Tone.PROGRESS,
                 )
             }
-            if (resource?.kind == "Pod" && state.metricsError != null) {
+            val metricsError = state.metricsError
+            if (resource?.kind == "Pod" && metricsError != null) {
                 ListNotice(
-                    text = stringResource(R.string.metrics_request_failed, state.metricsError!!.message),
+                    text = stringResource(R.string.metrics_request_failed, metricsError.message),
                     tone = ResourceHealth.Tone.BAD,
+                )
+            }
+            // A refresh that failed keeps the rows of the last good read. Without this the user
+            // would go on reading them as current.
+            val error = state.error
+            if (error != null && state.rows.isNotEmpty()) {
+                InlineBanner(
+                    title = stringResource(R.string.state_refresh_failed),
+                    message = error.message,
+                    actionLabel = stringResource(R.string.action_retry),
+                    onAction = vm::retry,
+                    modifier = Modifier.cardGutter(),
                 )
             }
 
             when {
                 state.loading -> LoadingState(label = stringResource(R.string.state_loading))
 
-                state.error != null && state.rows.isEmpty() -> ErrorState(
-                    error = state.error!!,
+                error != null && state.rows.isEmpty() -> ErrorState(
+                    error = error,
                     onRetry = vm::retry,
                 )
 
@@ -329,25 +358,23 @@ fun ResourceListScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     LazyColumn(
-                        contentPadding = PaddingValues(top = Spacing.TightGap, bottom = ListBottomPadding),
+                        contentPadding = PaddingValues(
+                            top = Spacing.TightGap,
+                            bottom = if (canCreate) ListBottomPaddingWithFab else ListBottomPadding,
+                        ),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(state.rows, key = { it.uid }) { row ->
                             ResourceListRow(
                                 row = row,
-                                kind = resourceLabel,
                                 showNamespace = vm.isAllNamespaces() || !namespaced,
                                 usage = state.metrics["${row.namespace}/${row.name}"],
                                 onClick = {
                                     navController.navigate(
-                                        Routes.objectDetail(
-                                            ref.key,
-                                            row.namespace ?: dev.rafa.kubemobile.ui.NO_NAMESPACE,
-                                            row.name,
-                                        ),
+                                        Routes.objectDetail(ref.key, row.namespace ?: NO_NAMESPACE, row.name),
                                     )
                                 },
-                                onLongPress = { overflowTarget = row },
+                                onMore = { overflowTarget = row },
                             )
                         }
                     }
@@ -359,13 +386,13 @@ fun ResourceListScreen(
     if (namespaceSheet) {
         NamespaceSheet(
             namespaces = namespaces,
-            selected = namespace,
-            clusterNamespace = app.activeProfile?.namespace,
-            onSelect = {
-                vm.setNamespace(it)
+            selected = setOfNotNull(namespace?.takeUnless { it == ALL_NAMESPACES }),
+            onSelectionChange = { chosen ->
+                vm.setNamespace(chosen.firstOrNull() ?: ALL_NAMESPACES)
                 namespaceSheet = false
             },
             onDismiss = { namespaceSheet = false },
+            defaultNamespace = app.activeProfile?.namespace,
         )
     }
 
@@ -388,9 +415,7 @@ fun ResourceListScreen(
     pendingScale?.let { row ->
         ScaleDialog(
             name = row.name,
-            current = row.object_["spec"]?.let { spec ->
-                (spec as? kotlinx.serialization.json.JsonObject)?.get("replicas")?.toString()?.toIntOrNull()
-            } ?: 1,
+            current = row.replicas ?: 1,
             onDismiss = { pendingScale = null },
             onConfirm = { replicas ->
                 pendingScale = null
@@ -428,42 +453,38 @@ fun ResourceListScreen(
     }
 
     overflowTarget?.let { row ->
-        ListRowSheet(
-            row = row,
-            kind = resourceLabel,
-            resource = resource,
+        ActionSheet(
+            title = row.name,
+            subtitle = listOfNotNull(resourceLabel, row.namespace).joinToString(" · "),
+            actions = rowActions(
+                kind = resourceLabel,
+                resource = resource,
+                onOpen = {
+                    navController.navigate(
+                        Routes.objectDetail(ref.key, row.namespace ?: NO_NAMESPACE, row.name),
+                    )
+                },
+                onScale = { pendingScale = row },
+                onRestart = { restartTarget = row },
+                onDelete = { pendingDelete = row },
+            ),
             onDismiss = { overflowTarget = null },
-            onOpen = {
-                overflowTarget = null
-                navController.navigate(
-                    Routes.objectDetail(ref.key, row.namespace ?: dev.rafa.kubemobile.ui.NO_NAMESPACE, row.name),
-                )
-            },
-            onDelete = {
-                overflowTarget = null
-                pendingDelete = row
-            },
-            onScale = {
-                overflowTarget = null
-                pendingScale = row
-            },
-            onRestart = {
-                overflowTarget = null
-                restartTarget = row
-            },
         )
     }
 
     if (createOpen) {
         CreateDialog(
             kind = resourceLabel,
-            yaml = vm.createYaml.value,
+            yaml = createYaml,
+            error = createError,
             onYamlChange = vm::setCreateYaml,
             onDismiss = {
                 createOpen = false
+                createError = null
                 vm.setCreateYaml("")
             },
             onSubmit = {
+                createError = null
                 vm.submitCreate(
                     onCreated = { name ->
                         createOpen = false
@@ -472,9 +493,9 @@ fun ResourceListScreen(
                                 .getString(R.string.list_created, name),
                         )
                     },
-                    onError = { error ->
-                        app.notify(error.message ?: "Create failed")
-                    },
+                    // Shown inside the dialog: the app's snackbar is behind this full-screen
+                    // window, where a refusal from the API server would go unseen.
+                    onError = { failure -> createError = failure.shortMessage() },
                 )
             },
         )
@@ -482,115 +503,34 @@ fun ResourceListScreen(
 }
 
 /* -------------------------------------------------------------------------------------------- */
-/* Namespace chips                                                                               */
-/* -------------------------------------------------------------------------------------------- */
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun NamespaceSheet(
-    namespaces: List<String>,
-    selected: String?,
-    clusterNamespace: String?,
-    onSelect: (String?) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var query by remember { mutableStateOf("") }
-    val visible = remember(query, namespaces) {
-        if (query.isBlank()) namespaces else namespaces.filter { it.contains(query, true) }
-    }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(bottom = Spacing.SheetPadding),
-        ) {
-            Text(
-                text = stringResource(R.string.label_namespace),
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.RowVertical),
-            )
-            if (namespaces.size > 6) {
-                SearchField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.RowVertical),
-                )
-            }
-            LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                item(key = "__all__") {
-                    NamespaceOption(
-                        label = stringResource(R.string.list_all),
-                        supporting = stringResource(R.string.label_all_namespaces),
-                        selected = selected == null || selected == ALL_NAMESPACES,
-                        onClick = { onSelect(ALL_NAMESPACES) },
-                    )
-                }
-                items(visible, key = { it }) { ns ->
-                    NamespaceOption(
-                        label = ns,
-                        supporting = if (ns == clusterNamespace) {
-                            stringResource(R.string.clusters_namespace_title)
-                        } else {
-                            null
-                        },
-                        selected = selected == ns,
-                        onClick = { onSelect(ns) },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NamespaceOption(
-    label: String,
-    supporting: String?,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    ListItem(
-        headlineContent = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        supportingContent = supporting?.let { text -> { SecondaryText(text, maxLines = 1) } },
-        leadingContent = if (selected) {
-            {
-                Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
-        } else {
-            null
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick),
-    )
-}
-
-/* -------------------------------------------------------------------------------------------- */
 /* Rows                                                                                          */
 /* -------------------------------------------------------------------------------------------- */
 
 /**
- * The workload row, as one rounded card. One line for the name, one line for
- * `scope · readiness · age [· restarts]`, and a trailing health pill carrying the rollout state.
- * Tap opens the object; long-press or the overflow button opens the row's action sheet. `ListItem`
- * supplies the >=48 dp touch target and grows with the system font scale, so nothing clips at the
- * largest setting.
+ * The workload row, as one rounded card. The name has the whole width beside the menu button and
+ * may take two lines, because the end of a pod name is the part that tells two pods apart. Below it
+ * the health pill leads `scope · readiness · age [· usage]`; when the two do not fit side by side
+ * the text moves to its own line instead of being cut. The pill is the only place rollout progress
+ * is drawn. Tap opens the object; the three dots and a long press open the same action sheet.
  */
 @Composable
 private fun ResourceListRow(
     row: ResourceRow,
-    kind: String,
     showNamespace: Boolean,
     usage: ResourceUsage?,
     onClick: () -> Unit,
-    onLongPress: () -> Unit,
+    onMore: () -> Unit,
 ) {
-    val health = remember(row.uid, kind) { Status.health(row.object_, kind) }
     val usageText = remember(usage) { usage?.let { usageLabel(it.cpuMillis, it.memoryBytes) } }
-    RowCard(onClick = onClick, onLongClick = onLongPress) {
+    val facts = buildList {
+        if (showNamespace) row.namespace?.let { add(it) }
+        // `Status.health` already folds readiness and restarts into its detail line.
+        row.health.detail?.let { add(it) }
+        humanAge(row.createdAt)?.let { add(it) }
+        // Usage last, so a narrow screen truncates the metric rather than readiness.
+        usageText?.let { add(it) }
+    }.joinToString(" · ")
+    RowCard(onClick = onClick, onLongClick = onMore) {
         ListItem(
             modifier = Modifier
                 .fillMaxWidth()
@@ -600,48 +540,32 @@ private fun ResourceListRow(
             headlineContent = {
                 Text(
                     text = row.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 1,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             },
             supportingContent = {
-                SecondaryText(
-                    text = buildList {
-                        if (showNamespace) row.namespace?.let { add(it) }
-                        // `Status.health` already folds readiness and restarts into its detail line;
-                        // appending them again here produced `2 restarts · ... · 2 restarts`.
-                        health.detail?.let { add(it) }
-                        humanAge(row.object_.str("metadata/creationTimestamp"))?.let { add(it) }
-                        // Usage last, so a narrow screen truncates the metric rather than readiness.
-                        usageText?.let { add(it) }
-                    }.joinToString(" · "),
-                    // Two lines only when there is a usage segment to fit, so plain rows stay compact
-                    // and the metric is never the part that gets ellipsised away.
-                    maxLines = if (usageText != null) 2 else 1,
-                )
-            },
-            leadingContent = if (health.progress != null && health.progress < 1f) {
-                {
-                    CircularProgressIndicator(
-                        progress = { health.progress },
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                    )
+                FlowRow(
+                    modifier = Modifier.padding(top = Spacing.TightGap),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.TightGap),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    HealthChip(row.health)
+                    if (facts.isNotEmpty()) {
+                        // Two lines only when there is a usage segment to fit, so plain rows stay
+                        // compact and the metric is never the part that gets ellipsised away.
+                        SecondaryText(text = facts, maxLines = if (usageText != null) 2 else 1)
+                    }
                 }
-            } else {
-                null
             },
             trailingContent = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    HealthChip(health)
-                    IconButton(onClick = onLongPress) {
-                        Icon(
-                            imageVector = Icons.Filled.MoreVert,
-                            contentDescription = stringResource(R.string.action_more),
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                IconButton(onClick = onMore) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = stringResource(R.string.action_more),
+                    )
                 }
             },
         )
@@ -668,83 +592,41 @@ private fun ListNotice(text: String, tone: ResourceHealth.Tone) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** What can be done to one row, limited to what its kind supports and the API allows. */
 @Composable
-private fun ListRowSheet(
-    row: ResourceRow,
+private fun rowActions(
     kind: String,
     resource: ApiResource?,
-    onDismiss: () -> Unit,
     onOpen: () -> Unit,
-    onDelete: () -> Unit,
     onScale: () -> Unit,
     onRestart: () -> Unit,
-) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
-        Column(Modifier.padding(bottom = Spacing.SheetPadding)) {
-            Text(
-                text = row.name,
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.ItemGap),
-            )
-            SecondaryText(
-                listOfNotNull(kind, row.namespace).joinToString(" · "),
-                modifier = Modifier.padding(horizontal = Spacing.SheetPadding),
-            )
-            Spacer(Modifier.size(Spacing.ItemGap))
-            if (resource?.supports("get") == true) {
-                SheetAction(stringResource(R.string.label_summary), Icons.Filled.Tune, onClick = onOpen)
-            }
-            if (kind in SCALABLE && resource?.supports("update") == true) {
-                SheetAction(stringResource(R.string.action_scale), Icons.Filled.Tune, onClick = onScale)
-            }
-            if (kind in RESTARTABLE && resource?.supports("patch") == true) {
-                SheetAction(stringResource(R.string.action_restart_rollout), Icons.Filled.Refresh, onClick = onRestart)
-            }
-            if (resource?.supports("delete") == true) {
-                SheetAction(
-                    label = stringResource(R.string.action_delete),
-                    icon = Icons.Filled.Delete,
-                    destructive = true,
-                    onClick = onDelete,
-                )
-            }
-        }
+    onDelete: () -> Unit,
+): List<MenuAction> = buildList {
+    if (resource?.supports("get") == true) {
+        add(MenuAction(stringResource(R.string.label_summary), onOpen, leadingIcon = Icons.Outlined.Info))
     }
-}
-
-@Composable
-private fun SheetAction(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    destructive: Boolean = false,
-    onClick: () -> Unit,
-) {
-    ListItem(
-        headlineContent = {
-            Text(
-                text = label,
-                color = if (destructive) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    Color.Unspecified
-                },
-            )
-        },
-        leadingContent = {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (destructive) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick),
-    )
+    if (kind in SCALABLE && resource?.supports("update") == true) {
+        add(MenuAction(stringResource(R.string.action_scale), onScale, leadingIcon = Icons.Filled.Tune))
+    }
+    if (kind in RESTARTABLE && resource?.supports("patch") == true) {
+        add(
+            MenuAction(
+                stringResource(R.string.action_restart_rollout),
+                onRestart,
+                leadingIcon = Icons.Filled.Refresh,
+            ),
+        )
+    }
+    if (resource?.supports("delete") == true) {
+        add(
+            MenuAction(
+                stringResource(R.string.action_delete),
+                onDelete,
+                destructive = true,
+                leadingIcon = Icons.Filled.Delete,
+            ),
+        )
+    }
 }
 
 /* -------------------------------------------------------------------------------------------- */
@@ -772,9 +654,7 @@ private fun ScaleDialog(
                     onValueChange = { value = it.filter(Char::isDigit).take(5) },
                     label = { Text(stringResource(R.string.list_scale_body)) },
                     singleLine = true,
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                        keyboardType = KeyboardType.Number,
-                    ),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     shape = KubeShapes.Field,
                     colors = softFieldColors(),
                 )
@@ -791,11 +671,16 @@ private fun ScaleDialog(
     )
 }
 
+/**
+ * The full-screen YAML editor for a new object. A refusal ([error]) is shown above the editor: this
+ * dialog is its own window over the app, so nothing the app shows behind it can be seen.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CreateDialog(
     kind: String,
     yaml: String,
+    error: String?,
     onYamlChange: (String) -> Unit,
     onDismiss: () -> Unit,
     onSubmit: () -> Unit,
@@ -825,13 +710,25 @@ private fun CreateDialog(
                     )
                 },
             ) { padding ->
-                Box(Modifier.padding(padding).fillMaxSize()) {
+                Column(
+                    Modifier
+                        .padding(padding)
+                        .fillMaxSize()
+                        .padding(Spacing.CardPadding),
+                ) {
+                    if (error != null) {
+                        InlineBanner(
+                            title = stringResource(R.string.list_create_failed),
+                            message = error,
+                        )
+                        Spacer(Modifier.size(Spacing.ItemGap))
+                    }
                     OutlinedTextField(
                         value = yaml,
                         onValueChange = onYamlChange,
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(Spacing.CardPadding),
+                            .fillMaxWidth()
+                            .weight(1f),
                         textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
                         label = { Text(stringResource(R.string.label_yaml)) },
                         shape = KubeShapes.Field,

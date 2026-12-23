@@ -3,6 +3,7 @@ package dev.rafa.kubemobile.ui
 import android.net.Uri
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
@@ -121,12 +122,17 @@ object Routes {
  * Every entry carries both halves of the Material icon pair — outlined while idle, filled while
  * selected. The shape change is the fastest read of "where am I", and it does not depend on colour
  * contrast alone.
+ *
+ * [pattern] is the route the destination is registered under. It differs from [route] only where
+ * the route takes an argument, and it is what identifies the tab's first screen on the back stack
+ * whatever argument that screen was opened with.
  */
 private enum class TopDestination(
     val route: String,
     val labelRes: Int,
     val icon: ImageVector,
     val selectedIcon: ImageVector,
+    val pattern: String = route,
 ) {
     Clusters(Routes.CLUSTERS, R.string.nav_clusters, Icons.Outlined.Dns, Icons.Filled.Dns),
     Browse(
@@ -135,7 +141,13 @@ private enum class TopDestination(
         Icons.AutoMirrored.Outlined.List,
         Icons.AutoMirrored.Filled.List,
     ),
-    GitOps(Routes.gitops(), R.string.nav_gitops, Icons.Outlined.AccountTree, Icons.Filled.AccountTree),
+    GitOps(
+        Routes.gitops(),
+        R.string.nav_gitops,
+        Icons.Outlined.AccountTree,
+        Icons.Filled.AccountTree,
+        pattern = Routes.GITOPS,
+    ),
     Events(Routes.EVENTS, R.string.nav_events, Icons.Outlined.Event, Icons.Filled.Event),
     Settings(Routes.SETTINGS, R.string.nav_settings, Icons.Outlined.Settings, Icons.Filled.Settings),
 }
@@ -203,7 +215,15 @@ fun KubeApp(app: AppViewModel) {
         // pushed every header down by a second status bar. The root reserves only the measured
         // height of its own bottom bar, and forwards that alone.
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            // With the bottom bar showing, the Scaffold already lifts the snackbar above it. A
+            // full-window screen has nothing under the snackbar but the system navigation bar,
+            // which this root deliberately does not inset for.
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = if (showBottomBar) Modifier else Modifier.navigationBarsPadding(),
+            )
+        },
         bottomBar = {
             // A plain conditional, not AnimatedVisibility: an animating bar makes the Scaffold
             // measure a moving height, which both animates the content padding and leaves the
@@ -221,7 +241,13 @@ fun KubeApp(app: AppViewModel) {
                             val selected = selectedTab == destination
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = { navController.navigateToTop(destination.route) },
+                                onClick = {
+                                    if (selected) {
+                                        navController.returnToTabRoot(destination)
+                                    } else {
+                                        navController.navigateToTop(destination.route)
+                                    }
+                                },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) destination.selectedIcon else destination.icon,
@@ -446,12 +472,34 @@ private fun GitOpsScreen(
 /* Navigation helpers                                                                            */
 /* -------------------------------------------------------------------------------------------- */
 
-/** Switches the bottom-bar destination without stacking duplicates. */
-fun NavController.navigateToTop(route: String) {
+/**
+ * Switches the bottom-bar destination without stacking duplicates.
+ *
+ * With [restore] the tab comes back as it was left, which is what the bottom bar wants. A restored
+ * entry keeps the arguments it was saved with and ignores the ones in [route], so a link that names
+ * a specific place inside a tab (a dashboard tile opening one GitOps tab) passes `restore = false`.
+ */
+fun NavController.navigateToTop(route: String, restore: Boolean = true) {
     navigate(route) {
         popUpTo(graph.startDestinationId) { saveState = true }
         launchSingleTop = true
-        restoreState = true
+        restoreState = restore
+    }
+}
+
+/**
+ * The tab that is already lit was tapped again: go back to its first screen. Popping is used rather
+ * than [navigateToTop], which would save the current screen and restore it straight away.
+ *
+ * The first screen is missing from the back stack when the tab's inner screen was opened from
+ * another tab (a resource list reached from a cluster summary); it is opened fresh then.
+ */
+private fun NavController.returnToTabRoot(destination: TopDestination) {
+    val rootOnStack = runCatching { getBackStackEntry(destination.pattern) }.isSuccess
+    if (rootOnStack) {
+        popBackStack(destination.pattern, inclusive = false)
+    } else {
+        navigateToTop(destination.route, restore = false)
     }
 }
 

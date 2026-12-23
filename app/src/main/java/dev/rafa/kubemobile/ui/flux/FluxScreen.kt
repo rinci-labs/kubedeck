@@ -16,10 +16,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Layers
@@ -99,7 +99,9 @@ fun FluxScreen(
     BottomBarScreen(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.flux_title)) },
+                // The three dashboards share one destination, so they share its title; the tab
+                // strip below already says which one is open.
+                title = { Text(stringResource(R.string.label_gitops)) },
                 scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
                 actions = {
                     IconButton(onClick = vm::refresh) {
@@ -217,7 +219,9 @@ fun FluxScreen(
                         vm.reconcile(target, withSource = false) { }
                     },
                 )
-                if (row.kind == "GitRepository" || row.kind == "OCIRepository" || row.kind == "HelmRepository") {
+                // Only these two kinds point at a source object; `GitOps.reconcile` skips the
+                // extra step for every other kind, sources included.
+                if (row.kind == FluxSection.KUSTOMIZATION.kind || row.kind == FluxSection.HELM_RELEASE.kind) {
                     ListItem(
                         headlineContent = { Text(stringResource(R.string.flux_reconcile_with_source)) },
                         supportingContent = { SecondaryText(stringResource(R.string.flux_sources)) },
@@ -346,15 +350,14 @@ private fun FluxRowView(row: FluxRow, onClick: () -> Unit, onMore: () -> Unit) {
                 }
                 IconButton(onClick = onMore) {
                     Icon(
-                        imageVector = Icons.Filled.Tune,
+                        imageVector = Icons.Filled.MoreVert,
                         contentDescription = stringResource(R.string.action_more),
-                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
             Spacer(Modifier.size(Spacing.ItemGap))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 HealthChip(row.health)

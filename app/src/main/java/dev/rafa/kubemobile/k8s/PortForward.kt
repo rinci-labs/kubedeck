@@ -35,7 +35,6 @@ data class PortForwardTarget(
 
 sealed interface PortForwardEvent {
     data class Started(val localPort: Int) : PortForwardEvent
-    data class Data(val direction: String, val bytes: Long) : PortForwardEvent
     data class Failure(val message: String) : PortForwardEvent
     data object Stopped : PortForwardEvent
 }
@@ -65,6 +64,23 @@ object PortForward {
     private const val UPSTREAM_BUFFER = 32 * 1024
     private const val ESTABLISH_TIMEOUT_SECONDS = 30L
 
+    /**
+     * Chunks of pod data one connection may hold for a local client that reads slowly. The pod
+     * sends chunks of a few tens of KiB, so this keeps a stalled client to a few MiB.
+     */
+    private const val DOWNSTREAM_QUEUE_CHUNKS = 256
+
+    /** How often a delivery that waits for room in that queue checks whether to give up. */
+    private const val DELIVER_POLL_MILLIS = 100L
+
+    /**
+     * How long a full queue may hold the tunnel back before its connection is dropped. The tunnel
+     * reader also answers the WebSocket keep-alive (every 30 s on the streaming client), so one
+     * local client that never reads would otherwise end the whole forward. Must stay below that
+     * interval.
+     */
+    private const val DOWNSTREAM_STALL_SECONDS = 15L
+
     private val EMPTY = ByteArray(0)
 
     /** Local listener that proxies TCP traffic into the pod through the forward tunnel. */
@@ -80,7 +96,10 @@ object PortForward {
             onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
         )
 
-        /** Activity and failures for this forward, for the UI to observe. */
+        /**
+         * Start, failures and stop of this forward, for the UI to observe. Traffic is not an
+         * event: the UI reads [transferredUp] and [transferredDown] when it needs them.
+         */
         val events: SharedFlow<PortForwardEvent> = sink.asSharedFlow()
 
         private val connections = CopyOnWriteArrayList<Link>()
@@ -269,7 +288,7 @@ object PortForward {
         /** The local TCP connection paired with one [Forward]. */
         private inner class Link(private val client: Socket, private val forward: Forward) {
             private val closed = AtomicBoolean(false)
-            private val down = LinkedBlockingQueue<ByteArray>()
+            private val down = LinkedBlockingQueue<ByteArray>(DOWNSTREAM_QUEUE_CHUNKS)
 
             fun startDownstream() {
                 Thread({
@@ -281,7 +300,6 @@ object PortForward {
                             out.write(chunk)
                             out.flush()
                             bytesDown.addAndGet(chunk.size.toLong())
-                            sink.tryEmit(PortForwardEvent.Data("down", chunk.size.toLong()))
                         }
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
@@ -293,14 +311,34 @@ object PortForward {
                 }, "pf-down-${forward.requestId}").apply { isDaemon = true }.start()
             }
 
-            /** Queues pod bytes for the local socket, without blocking the tunnel reader. */
+            /**
+             * Queues pod bytes for the local socket. While the queue is full this holds the tunnel
+             * reader, which is the only way to slow the pod down: the protocol has no flow control
+             * of its own. The wait is taken in short steps so that it ends as soon as this
+             * connection closes, and a client that takes nothing for [DOWNSTREAM_STALL_SECONDS]
+             * loses its connection instead of stalling every other one on the tunnel.
+             */
             fun deliver(bytes: ByteArray) {
-                if (!closed.get()) runCatching { down.put(bytes) }
+                val giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(DOWNSTREAM_STALL_SECONDS)
+                try {
+                    while (!closed.get()) {
+                        if (down.offer(bytes, DELIVER_POLL_MILLIS, TimeUnit.MILLISECONDS)) return
+                        if (System.nanoTime() - giveUpAt >= 0) {
+                            forward.fail("the local client stopped reading, so its connection was closed")
+                            return
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
 
-            /** The pod half-closed the connection; let the local socket drain and end. */
+            /**
+             * The pod half-closed the connection; let the local socket drain and end. The end
+             * marker queues behind the data like any chunk, so a full queue cannot lose it.
+             */
             fun remoteFinished() {
-                down.offer(EMPTY)
+                deliver(EMPTY)
             }
 
             /** Reads the local socket and forwards it into the data stream until EOF. */
@@ -313,7 +351,6 @@ object PortForward {
                         if (read < 0) break
                         if (read == 0) continue
                         bytesUp.addAndGet(read.toLong())
-                        sink.tryEmit(PortForwardEvent.Data("up", read.toLong()))
                         mux.writeData(forward.dataId, buffer, 0, read)
                     }
                 } catch (_: IOException) {
@@ -327,6 +364,9 @@ object PortForward {
             fun close() {
                 if (!closed.compareAndSet(false, true)) return
                 runCatching { client.close() }
+                // The socket is gone, so what is still queued has nowhere to go; dropping it also
+                // makes room for the marker that ends the downstream thread.
+                down.clear()
                 down.offer(EMPTY)
             }
         }

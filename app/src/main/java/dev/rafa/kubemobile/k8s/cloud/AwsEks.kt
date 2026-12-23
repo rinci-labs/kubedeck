@@ -93,15 +93,20 @@ object AwsEksBackend : CloudBackend {
     private fun String?.required(what: String): String =
         this?.takeIf { it.isNotBlank() } ?: throw CloudException("$what is missing")
 
-    /** Every name in the region. A page holds 100 unless asked otherwise, and names the next one. */
+    /**
+     * Every name in the region. A page holds 100 unless asked otherwise, and names the next one;
+     * [MAX_PAGES] ends an answer that would keep naming one forever.
+     */
     private fun clusterNames(api: EksApi): List<String> {
         val names = ArrayList<String>()
         var nextToken: String? = null
+        var pages = 0
         do {
             val page = api.get(CLUSTERS_PATH, listOfNotNull(nextToken?.let { "nextToken" to it }))
             page?.arrayAt("clusters")?.mapNotNullTo(names) { (it as? JsonPrimitive)?.contentOrNull }
             nextToken = page?.str("nextToken")?.takeIf { it.isNotEmpty() }
-        } while (nextToken != null)
+            pages++
+        } while (nextToken != null && pages < MAX_PAGES)
         return names
     }
 
@@ -140,6 +145,9 @@ object AwsEksBackend : CloudBackend {
     private const val EKS_SERVICE = "eks"
     private const val STS_SERVICE = "sts"
     private const val CLUSTERS_PATH = "/clusters"
+
+    /** 10,000 names at the default page size, far more than a region holds. */
+    private const val MAX_PAGES = 100
 
     private const val STS_ACTION = "GetCallerIdentity"
     private const val STS_API_VERSION = "2011-06-15"

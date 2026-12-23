@@ -1,22 +1,25 @@
 package dev.rafa.kubemobile.k8s
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import okhttp3.Call
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -26,6 +29,44 @@ import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+/* ---------------------------------------------------------------------------------------------- */
+/* Line streams                                                                                    */
+/* ---------------------------------------------------------------------------------------------- */
+
+/**
+ * Reads the response of [call] line by line, for the endpoints that answer with an open-ended text
+ * stream (logs, watch).
+ *
+ * The read blocks inside the socket, where a cancelled coroutine cannot reach it. So the flow
+ * cancels the call itself as soon as its collector goes away, which is what unblocks the read and
+ * frees the thread and the connection. [call] must come from the streaming client, which has no
+ * read timeout: a source that stays quiet is waiting, not failing. The two belong together, since
+ * without the cancel a quiet stream on that client would never be released.
+ */
+private fun lineStream(connection: KubeConnection, call: Call): Flow<String> = channelFlow {
+    launch {
+        try {
+            call.execute().use { res ->
+                if (!res.isSuccessful) {
+                    val text = runCatching { res.body.string() }.getOrDefault("")
+                    throw connection.toException(res.code, res.message, text)
+                }
+                val source = res.body.source()
+                while (true) {
+                    val line = source.readUtf8Line() ?: break
+                    send(line)
+                }
+            }
+        } catch (error: IOException) {
+            // Cancelling the call makes the blocked read fail. That is this flow being closed, and
+            // reporting it would put an error over whatever replaced the stream.
+            if (!call.isCanceled()) throw error
+        }
+        this@channelFlow.close()
+    }
+    awaitClose { call.cancel() }
+}.flowOn(Dispatchers.IO)
 
 /* ---------------------------------------------------------------------------------------------- */
 /* Logs                                                                                            */
@@ -55,31 +96,17 @@ object Logs {
         //   406 "only the following media types are accepted: application/json,
         //        application/yaml, application/vnd.kubernetes.protobuf"
         // and answers 200 + `Content-Type: text/plain` only when the client simply does not ask.
-        // The response body is already a plain-text line stream, which `stream` reads via
-        // `body.source().readUtf8Line()` below. Do not re-add an Accept header.
+        // The response body is already a plain-text line stream, which `stream` reads line by
+        // line through `lineStream`. Do not re-add an Accept header.
         return connection.newCall("GET", "/api/v1/namespaces/$namespace/pods/$pod/log", query).request()
     }
 
-    /** Streams log lines as they arrive. Cancelling the flow closes the connection. */
-    fun stream(connection: KubeConnection, namespace: String, pod: String, options: LogOptions): Flow<String> = flow {
-        val call = connection.client.newCall(request(connection, namespace, pod, options))
-        val response = call.execute()
-        response.use { res ->
-            if (!res.isSuccessful) {
-                val text = runCatching { res.body.string() }.getOrDefault("")
-                throw connection.toException(res.code, res.message, text)
-            }
-            val source = res.body.source()
-            try {
-                while (true) {
-                    val line = source.readUtf8Line() ?: break
-                    emit(line)
-                }
-            } finally {
-                runCatching { call.cancel() }
-            }
-        }
-    }.flowOn(Dispatchers.IO)
+    /**
+     * Streams log lines as they arrive. A pod that logs nothing keeps the stream open for as long
+     * as it is collected; cancelling the flow closes the connection at once.
+     */
+    fun stream(connection: KubeConnection, namespace: String, pod: String, options: LogOptions): Flow<String> =
+        lineStream(connection, connection.streamingClient.newCall(request(connection, namespace, pod, options)))
 
     /**
      * Merges the log streams of several pods into one flow, optionally prefixing every line with
@@ -136,20 +163,21 @@ sealed interface ExecOutput {
  */
 class ExecSession internal constructor(
     private val socket: WebSocket,
+    private val sink: Channel<ExecOutput>,
     private val command: List<String>,
     private val tty: Boolean,
 ) {
-    // The WebSocket listener starts delivering before the caller can subscribe (the server answers
-    // the upgrade, then immediately sends the ERROR Status for a container with no shell, or the
-    // initial prompt for a good one). With replay 0 those first frames are dropped, so a real exec
-    // failure was only ever reported as a later read timeout. A small replay window keeps them.
-    private val sink = MutableSharedFlow<ExecOutput>(
-        replay = 512,
-        extraBufferCapacity = 512,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-
-    val output: SharedFlow<ExecOutput> = sink.asSharedFlow()
+    /**
+     * Everything the session produces, in order and without gaps, for a single collector. The flow
+     * completes after [ExecOutput.Closed] or after the failure that ended the connection.
+     *
+     * The WebSocket listener starts delivering before the caller can collect (the server answers
+     * the upgrade, then immediately sends the ERROR Status for a container with no shell, or the
+     * initial prompt for a good one); the channel behind this flow holds those first frames. When
+     * it is full the socket's reader waits for the collector, so heavy output is slowed down at
+     * the source and no text is lost.
+     */
+    val output: Flow<ExecOutput> = sink.receiveAsFlow()
 
     val banner: String
         get() = "$ ${command.joinToString(" ")}\n"
@@ -173,13 +201,14 @@ class ExecSession internal constructor(
     fun close() {
         runCatching { socket.send(byteArrayOf(CLOSE).toByteString()) }
         runCatching { socket.close(1000, "client closed") }
-    }
-
-    internal fun emit(output: ExecOutput) {
-        sink.tryEmit(output)
+        // Nobody reads after a close, and a full buffer must not keep the socket's reader waiting.
+        sink.cancel()
     }
 
     internal companion object {
+        /** Frames held for a collector that has not caught up before the socket's reader waits. */
+        const val OUTPUT_BUFFER = 512
+
         const val STDIN: Byte = 0
         const val STDOUT: Byte = 1
         const val STDERR: Byte = 2
@@ -193,9 +222,16 @@ object Exec {
 
     private const val SUBPROTOCOL = "v4.channel.k8s.io"
 
+    /** How long the API server gets to accept or refuse the exec before the attempt is given up. */
+    private const val OPEN_TIMEOUT_MILLIS = 30_000L
+
     /**
      * Opens an interactive session. [onReady] fires once the server accepts the upgrade, which is
      * also when the UI should start forwarding keystrokes.
+     *
+     * Returns only a session the server accepted. A refusal, a server that does not answer in time
+     * and a caller that is cancelled while waiting all close the socket before this throws, so no
+     * shell is left running in the container without anyone holding it.
      */
     suspend fun start(
         connection: KubeConnection,
@@ -223,9 +259,9 @@ object Exec {
             .header("Sec-WebSocket-Protocol", SUBPROTOCOL)
             .build()
 
-        var session: ExecSession? = null
-        val opened = java.util.concurrent.CompletableFuture<Unit>()
-        val failure = java.util.concurrent.CompletableFuture<Throwable>()
+        val sink = Channel<ExecOutput>(ExecSession.OUTPUT_BUFFER)
+        // Completes when the server accepts the upgrade, fails with whatever refused it.
+        val opened = CompletableDeferred<Unit>()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
                 opened.complete(Unit)
@@ -238,12 +274,13 @@ object Exec {
                 val channel = data[0]
                 val payload = data.copyOfRange(1, data.size)
                 when (channel) {
-                    ExecSession.STDOUT -> session?.emit(ExecOutput.Stdout(String(payload, Charsets.UTF_8)))
-                    ExecSession.STDERR -> session?.emit(ExecOutput.Stderr(String(payload, Charsets.UTF_8)))
-                    ExecSession.ERROR -> {
-                        val error = execStatusException(String(payload, Charsets.UTF_8).trim())
-                        session?.emit(ExecOutput.Failure(error.message ?: "exec failed"))
-                        failure.complete(error)
+                    ExecSession.STDOUT -> sink.deliver(ExecOutput.Stdout(String(payload, Charsets.UTF_8)))
+                    ExecSession.STDERR -> sink.deliver(ExecOutput.Stderr(String(payload, Charsets.UTF_8)))
+                    // The same channel reports a shell that exited normally (`"status":"Success"`);
+                    // only a real failure is passed on.
+                    ExecSession.ERROR -> execStatusException(String(payload, Charsets.UTF_8).trim())?.let { error ->
+                        sink.deliver(ExecOutput.Failure(error.message ?: "exec failed"))
+                        opened.completeExceptionally(error)
                     }
                     // The close channel doubles as a resize echo; ignore it.
                     else -> Unit
@@ -251,15 +288,15 @@ object Exec {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                session?.emit(ExecOutput.Stdout(text))
+                sink.deliver(ExecOutput.Stdout(text))
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                session?.emit(ExecOutput.Closed)
+                sink.finish(ExecOutput.Closed)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                session?.emit(ExecOutput.Closed)
+                sink.finish(ExecOutput.Closed)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
@@ -272,30 +309,48 @@ object Exec {
                 } else {
                     IOException(t.message ?: "exec connection failed", t)
                 }
-                session?.emit(ExecOutput.Failure(error.message ?: "exec failed"))
-                failure.complete(error)
+                sink.finish(ExecOutput.Failure(error.message ?: "exec failed"))
+                opened.completeExceptionally(error)
             }
         }
 
         val webSocket = connection.streamingClient.newWebSocket(request, listener)
-        session = ExecSession(webSocket, command, tty)
         // The server answers the upgrade only after it accepted the exec; a failure (forbidden,
         // pod not running, bad container) arrives first and must surface to the caller.
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
-            val settled = java.util.concurrent.CompletableFuture.anyOf(opened, failure)
-            runCatching { settled.get(30, java.util.concurrent.TimeUnit.SECONDS) }
-            failure.getNow(null)?.let { throw it }
+        try {
+            withTimeoutOrNull(OPEN_TIMEOUT_MILLIS) { opened.await() }
+                ?: throw IOException("Timed out waiting for the API server to open the shell")
+        } catch (failure: Throwable) {
+            webSocket.cancel()
+            sink.cancel()
+            throw failure
         }
-        return session
+        return ExecSession(webSocket, sink, command, tty)
+    }
+
+    /**
+     * Hands one frame to the session's reader. Waits for room when the reader is behind: the
+     * WebSocket thread stops reading meanwhile, which slows the sender down instead of losing text.
+     * A frame for a session that was closed is discarded.
+     */
+    private fun Channel<ExecOutput>.deliver(output: ExecOutput) {
+        trySendBlocking(output)
+    }
+
+    /** Delivers the event that ends the session; anything the socket reports after it is ignored. */
+    private fun Channel<ExecOutput>.finish(output: ExecOutput) {
+        trySendBlocking(output)
+        close()
     }
 
     /**
      * The server's `ERROR` channel carries a Kubernetes `Status` object. Keep its code and reason so
      * a failed exec (no such binary, container not running) maps to an accurate message instead of
-     * reading as a lost connection.
+     * reading as a lost connection. Null for the `Success` status that reports a normal exit.
      */
-    private fun execStatusException(text: String): KubeApiException {
+    private fun execStatusException(text: String): KubeApiException? {
         val obj = runCatching { KubeJson.parseToJsonElement(text).jsonObject }.getOrNull()
+        if ((obj?.get("status") as? JsonPrimitive)?.content == "Success") return null
         val code = (obj?.get("code") as? JsonPrimitive)?.content?.toIntOrNull() ?: 500
         val reason = (obj?.get("reason") as? JsonPrimitive)?.content.orEmpty()
         return KubeApiException(code, reason, text)
@@ -310,42 +365,35 @@ data class WatchEvent(val type: String, val obj: JsonObject)
 
 object Watches {
 
-    /** Server-side watch: `?watch=true`, one JSON document per line. */
+    /**
+     * Server-side watch: `?watch=true`, one JSON document per line. Cancelling the flow closes the
+     * connection.
+     */
     fun stream(
         connection: KubeConnection,
         resource: ApiResource,
         namespace: String?,
         resourceVersion: String? = null,
         labelSelector: String? = null,
-    ): Flow<WatchEvent> = flow {
+    ): Flow<WatchEvent> {
         val query = buildMap {
             put("watch", "true")
             put("allowWatchBookmarks", "true")
             resourceVersion?.takeIf { it.isNotBlank() }?.let { put("resourceVersion", it) }
             labelSelector?.takeIf { it.isNotBlank() }?.let { put("labelSelector", it) }
         }
-        val call = connection.newCall("GET", resource.basePath(namespace), query)
-        val response = call.execute()
-        response.use { res ->
-            if (!res.isSuccessful) {
-                throw connection.toException(res.code, res.message, res.body.string())
+        // `newCall` already builds on the streaming client, as `lineStream` requires.
+        return lineStream(connection, connection.newCall("GET", resource.basePath(namespace), query))
+            .mapNotNull { line ->
+                if (line.isBlank()) return@mapNotNull null
+                val obj = runCatching { KubeJson.parseToJsonElement(line) as? JsonObject }.getOrNull()
+                    ?: return@mapNotNull null
+                val type = obj.str("type") ?: return@mapNotNull null
+                val payload = obj.objAt("object") ?: return@mapNotNull null
+                WatchEvent(type, payload)
             }
-            val source = res.body.source()
-            try {
-                while (true) {
-                    val line = source.readUtf8Line() ?: break
-                    if (line.isBlank()) continue
-                    val obj = runCatching { KubeJson.parseToJsonElement(line) as? JsonObject }.getOrNull()
-                        ?: continue
-                    val type = obj.str("type") ?: continue
-                    val payload = obj.objAt("object") ?: continue
-                    emit(WatchEvent(type, payload))
-                }
-            } finally {
-                runCatching { call.cancel() }
-            }
-        }
-    }.flowOn(Dispatchers.IO)
+            .flowOn(Dispatchers.IO)
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -392,22 +440,56 @@ object Metrics {
         return text.toDoubleOrNull()?.toLong()
     }
 
-    /** Returns pod metrics keyed by `namespace/name`. */
-    suspend fun podMetrics(connection: KubeConnection, catalog: ApiCatalog): Map<String, ResourceUsage> {
+    /**
+     * Returns pod metrics keyed by `namespace/name`: those of [namespace], or of the whole cluster
+     * when it is null. A screen that shows one namespace should pass it, so the reply does not
+     * carry every other pod's usage.
+     */
+    suspend fun podMetrics(
+        connection: KubeConnection,
+        catalog: ApiCatalog,
+        namespace: String? = null,
+    ): Map<String, ResourceUsage> {
         val resource = catalog.forResource("pods", "metrics.k8s.io") ?: return emptyMap()
-        val list = KubeList.from(connection.get(resource.basePath(null)))
+        val list = KubeList.from(connection.get(resource.basePath(namespace)))
         return list.items.mapNotNull { item ->
-            val name = item.str("metadata/name") ?: return@mapNotNull null
-            val namespace = item.str("metadata/namespace")
-            val containers = item.arrayAt("containers")?.mapNotNull { it as? JsonObject }.orEmpty()
-            var cpu = 0L
-            var memory = 0L
-            containers.forEach { container ->
-                parseQuantity(container.str("usage/cpu"), isCpu = true)?.let { cpu += it }
-                parseQuantity(container.str("usage/memory"), isCpu = false)?.let { memory += it }
-            }
-            (namespace?.let { "$it/$name" } ?: name) to ResourceUsage(name, namespace, cpu, memory)
+            val usage = podUsage(item) ?: return@mapNotNull null
+            (usage.namespace?.let { "$it/${usage.name}" } ?: usage.name) to usage
         }.toMap()
+    }
+
+    /**
+     * Returns the usage of one pod, read as a single object. Null when there is no reading: no
+     * metrics-server, or a pod it has not sampled yet (too new, or not running), which it answers
+     * with 404.
+     */
+    suspend fun podMetric(
+        connection: KubeConnection,
+        catalog: ApiCatalog,
+        namespace: String,
+        name: String,
+    ): ResourceUsage? {
+        val resource = catalog.forResource("pods", "metrics.k8s.io") ?: return null
+        val item = try {
+            connection.get("${resource.basePath(namespace)}/$name")
+        } catch (error: KubeApiException) {
+            if (error.isNotFound) return null
+            throw error
+        }
+        return (item as? JsonObject)?.let { podUsage(it) }
+    }
+
+    /** One `PodMetrics` object as a reading: the sum over its containers. */
+    private fun podUsage(item: JsonObject): ResourceUsage? {
+        val name = item.str("metadata/name") ?: return null
+        val containers = item.arrayAt("containers")?.mapNotNull { it as? JsonObject }.orEmpty()
+        var cpu = 0L
+        var memory = 0L
+        containers.forEach { container ->
+            parseQuantity(container.str("usage/cpu"), isCpu = true)?.let { cpu += it }
+            parseQuantity(container.str("usage/memory"), isCpu = false)?.let { memory += it }
+        }
+        return ResourceUsage(name, item.str("metadata/namespace"), cpu, memory)
     }
 
     /**

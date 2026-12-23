@@ -94,6 +94,74 @@ class CloudSignInTest {
     }
 
     @Test
+    fun anEditedCredentialNeverReusesTheTokenOfTheOldOne() {
+        val first = profile()
+        val edited = first.copy(cloud = first.cloud!!.copy(apiToken = "dop_v1_rotated"))
+        repeat(2) { server.enqueue(MockResponse().setBody("{}")) }
+        get(first)
+        get(edited)
+        server.takeRequest()
+        assertEquals("Bearer token-2", server.takeRequest().getHeader("Authorization"))
+    }
+
+    /* --------------------------- a kubeconfig's cluster, checked at the provider --------------------------- */
+
+    private val listed = ManagedCluster(
+        provider = CloudProvider.DIGITALOCEAN,
+        id = "c1",
+        name = "prod",
+        region = "sgp1",
+        version = "1.33.1",
+        status = "running",
+        server = "https://C1.k8s.ondigitalocean.com",
+        caPem = null,
+        auth = CloudAuth(CloudProvider.DIGITALOCEAN, clusterId = "c1", apiToken = "dop_v1_x"),
+    )
+
+    private val completing = object : CloudBackend {
+        override val provider = CloudProvider.DIGITALOCEAN
+        override fun clusters(auth: CloudAuth, http: CloudHttp) = listOf(listed)
+        override fun token(auth: CloudAuth, http: CloudHttp) = CloudToken("unused", 0)
+        override fun resolve(cluster: ManagedCluster, http: CloudHttp) = cluster.copy(caPem = "PROVIDER-CA")
+    }
+
+    private fun imported(server: String) = ClusterProfile(
+        id = "p1",
+        name = "from-a-file",
+        server = server,
+        caCertPem = "FILE-CA",
+        insecureSkipTlsVerify = true,
+        // What the file says the cluster is; the provider's own answer replaces it.
+        cloud = CloudAuth(CloudProvider.DIGITALOCEAN, clusterId = "some-other-cluster"),
+    )
+
+    @Test
+    fun aKubeconfigsClusterIsBoundToTheOneItsProviderListsAtThatAddress() {
+        val adopted = Cloud.adopt(imported("https://c1.k8s.ondigitalocean.com:443/"), listOf(listed), CloudHttp(), completing)
+        assertEquals("c1", adopted.cloud!!.clusterId)
+        assertTrue(adopted.cloud!!.hasSecret)
+        // The provider's CA is trusted from then on, and the file's "skip verification" is undone.
+        assertEquals("PROVIDER-CA", adopted.caCertPem)
+        assertEquals(false, adopted.insecureSkipTlsVerify)
+    }
+
+    @Test
+    fun anAddressTheProviderDoesNotListNeverGetsTheCredential() {
+        try {
+            Cloud.adopt(imported("https://c1.k8s.ondigitalocean.com.evil.example"), listOf(listed), CloudHttp(), completing)
+            fail("a token must not be sent to an address the provider does not know")
+        } catch (refused: CloudException) {
+            assertTrue(refused.message!!.contains("c1.k8s.ondigitalocean.com.evil.example"))
+        }
+    }
+
+    @Test
+    fun aCredentialNeverShowsInItsOwnDescription() {
+        val auth = CloudAuth(CloudProvider.AWS, clusterName = "prod", region = "us-east-1", accessKeyId = "AKIAEXAMPLE", secretAccessKey = "wJalrXUtnFEMI")
+        assertEquals(false, "$auth ${CloudToken("secret-token", 1)}".let { "wJalrXUtnFEMI" in it || "AKIAEXAMPLE" in it || "secret-token" in it })
+    }
+
+    @Test
     fun aProfileWithoutItsSecretSaysWhatToAddAndSendsNothing() {
         try {
             get(profile(CloudAuth(CloudProvider.AWS, clusterName = "prod", region = "us-east-1")))

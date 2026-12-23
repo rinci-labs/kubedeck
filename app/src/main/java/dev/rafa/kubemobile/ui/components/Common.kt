@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,8 +23,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.unit.max
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -77,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.ops.ResourceHealth
+import dev.rafa.kubemobile.ui.ALL_NAMESPACES
 import dev.rafa.kubemobile.ui.Spacing
 import dev.rafa.kubemobile.ui.cardGutter
 import dev.rafa.kubemobile.ui.UiError
@@ -110,6 +128,70 @@ fun BottomBarScreen(
         content = content,
     )
 }
+
+/**
+ * The top bar of a screen that says one more thing about its title: the cluster a catalog belongs
+ * to, the scope and size of a feed.
+ *
+ * A Material top bar is a fixed 64 dp, which a stacked title and subtitle outgrow at about 1.45×
+ * font size and are then clipped. This bar asks for the height its two lines need at the current
+ * font scale instead, and both lines end in an ellipsis rather than pushing the actions out.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DetailTopBar(
+    title: String,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val subtitleStyle = MaterialTheme.typography.labelMedium
+    val twoLines = !subtitle.isNullOrBlank()
+    val height = if (twoLines) {
+        val linesHeight = with(LocalDensity.current) {
+            MaterialTheme.typography.titleLarge.lineHeight.toDp() + subtitleStyle.lineHeight.toDp()
+        }
+        max(TopBarMinHeight, linesHeight + TopBarLinesPadding * 2)
+    } else {
+        TopBarMinHeight
+    }
+    TopAppBar(
+        modifier = modifier,
+        expandedHeight = height,
+        title = {
+            Column {
+                Text(text = title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (twoLines) {
+                    Text(
+                        text = subtitle.orEmpty(),
+                        style = subtitleStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        },
+        navigationIcon = {
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.action_back),
+                    )
+                }
+            }
+        },
+        actions = actions,
+    )
+}
+
+/** Material's own height for a one-line top bar; [DetailTopBar] never goes below it. */
+private val TopBarMinHeight = 64.dp
+
+/** Room kept above and below the two text lines of a [DetailTopBar] once it has to grow. */
+private val TopBarLinesPadding = 8.dp
 
 /* -------------------------------------------------------------------------------------------- */
 /* Health chip                                                                                   */
@@ -183,6 +265,11 @@ fun ToneDot(tone: ResourceHealth.Tone, size: androidx.compose.ui.unit.Dp = 8.dp)
 /* States                                                                                        */
 /* -------------------------------------------------------------------------------------------- */
 
+/**
+ * "There is nothing to show, and that is not a failure." [content] is for what a plain sentence
+ * cannot carry, such as the list of CRDs a dashboard looked for; it sits between the text and the
+ * buttons.
+ */
 @Composable
 fun EmptyState(
     title: String,
@@ -193,6 +280,37 @@ fun EmptyState(
     onAction: (() -> Unit)? = null,
     secondaryActionLabel: String? = null,
     onSecondaryAction: (() -> Unit)? = null,
+    content: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+    StatePanel(
+        title = title,
+        body = body,
+        modifier = modifier,
+        icon = icon,
+        actionLabel = actionLabel,
+        onAction = onAction,
+        secondaryActionLabel = secondaryActionLabel,
+        onSecondaryAction = onSecondaryAction,
+        content = content,
+    )
+}
+
+/**
+ * The one centred layout behind [EmptyState] and [ErrorState]. "Nothing here" and "it failed" must
+ * differ in icon and wording only, so the title style, the text measure and the buttons live here
+ * and neither state can drift from the other.
+ */
+@Composable
+private fun StatePanel(
+    title: String,
+    body: String,
+    modifier: Modifier,
+    icon: (@Composable () -> Unit)?,
+    actionLabel: String?,
+    onAction: (() -> Unit)?,
+    secondaryActionLabel: String?,
+    onSecondaryAction: (() -> Unit)?,
+    content: (@Composable ColumnScope.() -> Unit)?,
 ) {
     // Deliberately not scrollable: callers place these inside LazyColumn items, where a nested
     // verticalScroll would be measured against an infinite height and throw. Centre and wrap
@@ -208,7 +326,7 @@ fun EmptyState(
         if (icon != null) Spacer(Modifier.size(Spacing.ContentInset))
         Text(
             text = title,
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.titleMedium,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.size(Spacing.ItemGap))
@@ -219,6 +337,10 @@ fun EmptyState(
             textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = EmptyStateMaxWidth),
         )
+        if (content != null) {
+            Spacer(Modifier.size(Spacing.ContentInset))
+            content()
+        }
         if ((actionLabel != null && onAction != null) ||
             (secondaryActionLabel != null && onSecondaryAction != null)
         ) {
@@ -249,43 +371,34 @@ fun EmptyState(
 /** Keeps empty-state copy and buttons at a readable measure on wide screens and tablets. */
 private val EmptyStateMaxWidth = 360.dp
 
-/** Error surface that always shows the API server's own message plus a retry affordance. */
+/**
+ * Error surface that always shows the API server's own message plus a retry affordance. It is the
+ * same panel as [EmptyState] with a red icon, so a failure never looks like a different screen.
+ */
 @Composable
 fun ErrorState(
     error: UiError,
     onRetry: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(Spacing.EmptyStatePadding),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        IconTile(
-            icon = Icons.Outlined.ErrorOutline,
-            tone = ResourceHealth.Tone.BAD,
-            size = 48.dp,
-        )
-        Spacer(Modifier.size(Spacing.ContentInset))
-        Text(
-            text = stringResource(error.titleRes),
-            style = MaterialTheme.typography.titleMedium,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.size(Spacing.ItemGap))
-        Text(
-            text = error.message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-        if (onRetry != null) {
-            Spacer(Modifier.size(Spacing.ContentInset))
-            FilledTonalButton(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
-        }
-    }
+    StatePanel(
+        title = stringResource(error.titleRes),
+        body = error.message,
+        modifier = modifier,
+        icon = {
+            IconTile(
+                icon = Icons.Outlined.ErrorOutline,
+                tone = ResourceHealth.Tone.BAD,
+                size = 48.dp,
+            )
+        },
+        actionLabel = stringResource(R.string.action_retry),
+        onAction = onRetry,
+        secondaryActionLabel = null,
+        onSecondaryAction = null,
+        content = content,
+    )
 }
 
 /**
@@ -413,6 +526,15 @@ fun SectionCard(
     }
 }
 
+/**
+ * One fact of an object: what it is called and what it is.
+ *
+ * Short labels sit in a fixed column beside the value, so a run of rows reads as a table. A label
+ * that does not fit that column on one line (label and annotation keys such as
+ * `app.kubernetes.io/managed-by`) would wrap there and leave the value about 140 dp on a phone, so
+ * such a row is [stacked]: the key above a full-width value that shows three lines and opens on
+ * tap. Leave [stacked] null to let the label's width decide; pass a value to force either layout.
+ */
 @Composable
 fun KeyValueRow(
     label: String,
@@ -420,43 +542,115 @@ fun KeyValueRow(
     modifier: Modifier = Modifier,
     copyable: Boolean = false,
     monospace: Boolean = false,
+    stacked: Boolean? = null,
 ) {
-    val context = LocalContext.current
+    val labelStyle = MaterialTheme.typography.bodySmall
+    val valueStyle = if (monospace) labelStyle.copy(fontFamily = FontFamily.Monospace) else labelStyle
+    if (stacked ?: !fitsLabelColumn(label, labelStyle)) {
+        StackedKeyValueRow(label, value, labelStyle, valueStyle, copyable, modifier)
+        return
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = Spacing.CardPadding, vertical = 6.dp),
+            .padding(horizontal = Spacing.CardPadding, vertical = KeyValueRowVertical),
         verticalAlignment = Alignment.Top,
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodySmall,
+            style = labelStyle,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(124.dp),
+            modifier = Modifier.width(KeyValueLabelWidth),
         )
         Text(
             text = value,
-            style = if (monospace) {
-                MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-            } else {
-                MaterialTheme.typography.bodySmall
-            },
+            style = valueStyle,
             modifier = Modifier.weight(1f),
         )
-        if (copyable) {
-            IconButton(
-                onClick = { context.copyToClipboard(label, value) },
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.ContentCopy,
-                    contentDescription = stringResource(R.string.action_copy_named, label),
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
+        if (copyable) CopyValueButton(label, value)
     }
 }
+
+/** The key over its value; a value longer than [STACKED_VALUE_LINES] lines opens and closes on tap. */
+@Composable
+private fun StackedKeyValueRow(
+    label: String,
+    value: String,
+    labelStyle: TextStyle,
+    valueStyle: TextStyle,
+    copyable: Boolean,
+    modifier: Modifier,
+) {
+    var expanded by remember(value) { mutableStateOf(false) }
+    // Only a value that was actually cut is tappable, so short rows do not announce an action
+    // that would change nothing.
+    var cut by remember(value) { mutableStateOf(false) }
+    val toggle = if (expanded || cut) {
+        Modifier.clickable(
+            onClickLabel = stringResource(if (expanded) R.string.value_show_less else R.string.value_show_all),
+        ) { expanded = !expanded }
+    } else {
+        Modifier
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(toggle)
+            .padding(horizontal = Spacing.CardPadding, vertical = KeyValueRowVertical),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = labelStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(2.dp))
+            Text(
+                text = value,
+                style = valueStyle,
+                maxLines = if (expanded) Int.MAX_VALUE else STACKED_VALUE_LINES,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout -> if (!expanded) cut = layout.hasVisualOverflow },
+            )
+        }
+        if (copyable) CopyValueButton(label, value)
+    }
+}
+
+@Composable
+private fun CopyValueButton(label: String, value: String) {
+    val context = LocalContext.current
+    IconButton(
+        onClick = { context.copyToClipboard(label, value) },
+        modifier = Modifier.size(32.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.ContentCopy,
+            contentDescription = stringResource(R.string.action_copy_named, label),
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+/** Whether [label] fits the label column of a [KeyValueRow] on one line at the current font scale. */
+@Composable
+private fun fitsLabelColumn(label: String, style: TextStyle): Boolean {
+    // The answer is remembered here, so the measurer's own cache would only cost memory per row.
+    val measurer = rememberTextMeasurer(cacheSize = 0)
+    val columnWidth = with(LocalDensity.current) { KeyValueLabelWidth.roundToPx() }
+    return remember(label, style, columnWidth, measurer) {
+        measurer.measure(text = label, style = style, softWrap = false, maxLines = 1).size.width <= columnWidth
+    }
+}
+
+/** The label column of a side-by-side [KeyValueRow]. */
+private val KeyValueLabelWidth = 124.dp
+
+private val KeyValueRowVertical = 6.dp
+
+/** How much of a stacked value shows before it is tapped open. */
+private const val STACKED_VALUE_LINES = 3
 
 /**
  * The one tab strip: every multi-section surface in the app uses it — object detail, Helm release
@@ -480,7 +674,7 @@ fun TabStrip(
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
             .padding(vertical = Spacing.ItemGap),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         tabs.forEachIndexed { index, text ->
@@ -855,6 +1049,243 @@ fun ConfirmDeleteDialog(
     )
 }
 
+
+/**
+ * The actions of one row, as a sheet: the same list whether the row's three dots were tapped or the
+ * row was pressed and held, so the two gestures can never offer different things. Choosing an
+ * action closes the sheet first.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ActionSheet(
+    title: String,
+    actions: List<MenuAction>,
+    onDismiss: () -> Unit,
+    subtitle: String? = null,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = Spacing.SheetPadding),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.ItemGap),
+            )
+            if (subtitle != null) {
+                SecondaryText(subtitle, modifier = Modifier.padding(horizontal = Spacing.SheetPadding))
+            }
+            Spacer(Modifier.size(Spacing.ItemGap))
+            actions.forEach { action ->
+                val tint = when {
+                    !action.enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = DISABLED_ALPHA)
+                    action.destructive -> MaterialTheme.colorScheme.error
+                    else -> null
+                }
+                ListItem(
+                    headlineContent = { Text(text = action.label, color = tint ?: Color.Unspecified) },
+                    leadingContent = action.leadingIcon?.let { vector ->
+                        {
+                            Icon(
+                                imageVector = vector,
+                                contentDescription = null,
+                                tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(enabled = action.enabled, role = Role.Button) {
+                        onDismiss()
+                        action.onClick()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Material's opacity for the content of a disabled control. */
+private const val DISABLED_ALPHA = 0.38f
+
+/* -------------------------------------------------------------------------------------------- */
+/* Namespace scope                                                                               */
+/* -------------------------------------------------------------------------------------------- */
+
+/**
+ * The namespace control of a content header: a pill that names the current scope and opens
+ * [NamespaceSheet]. It lives in the content, not the top bar, because a namespace name has no upper
+ * length and the bar's title must not be squeezed by it. The label ends in an ellipsis once the
+ * chip reaches the width its parent allows.
+ */
+@Composable
+fun NamespaceChip(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AssistChip(
+        modifier = modifier,
+        shape = KubeShapes.Pill,
+        onClick = onClick,
+        label = { Text(text = label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = {
+            Icon(
+                imageVector = Icons.Filled.FolderOpen,
+                contentDescription = stringResource(R.string.label_namespace),
+                modifier = Modifier.size(16.dp),
+            )
+        },
+        trailingIcon = {
+            Icon(
+                imageVector = Icons.Filled.ArrowDropDown,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+        },
+    )
+}
+
+/**
+ * The one namespace picker. It scrolls, so a cluster with more namespaces than fit the sheet can
+ * still reach the last one, and it offers a search once the list is long.
+ *
+ * [selected] is the set of chosen namespaces; an empty set means the whole cluster, shown as the
+ * first option. Every choice is reported through [onSelectionChange]. Without [multiSelect] a tap
+ * replaces the choice, and the caller closes the sheet in response. With it a tap adds or removes
+ * one namespace and the sheet stays open until its Done button, which calls [onDismiss].
+ *
+ * [defaultNamespace] is marked as the cluster's own; [description] says what the choice applies to.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NamespaceSheet(
+    namespaces: List<String>,
+    selected: Set<String>,
+    onSelectionChange: (Set<String>) -> Unit,
+    onDismiss: () -> Unit,
+    multiSelect: Boolean = false,
+    defaultNamespace: String? = null,
+    description: String? = null,
+) {
+    var query by remember { mutableStateOf("") }
+    val visible = remember(query, namespaces) {
+        if (query.isBlank()) namespaces else namespaces.filter { it.contains(query.trim(), ignoreCase = true) }
+    }
+    val role = if (multiSelect) Role.Checkbox else Role.RadioButton
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(bottom = Spacing.SheetPadding),
+        ) {
+            Text(
+                text = stringResource(R.string.label_namespace),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.ItemGap),
+            )
+            if (description != null) {
+                SecondaryText(
+                    text = description,
+                    modifier = Modifier.padding(horizontal = Spacing.SheetPadding),
+                    maxLines = 3,
+                )
+            }
+            if (namespaces.size > NAMESPACE_SEARCH_THRESHOLD) {
+                SearchField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.ItemGap),
+                )
+            }
+            // Weighted without fill: the list takes what the sheet has left and scrolls inside it,
+            // while a short list keeps the sheet short.
+            LazyColumn(Modifier.weight(1f, fill = false)) {
+                // The sentinel has an underscore, which no namespace name can, so the key is unique.
+                item(key = ALL_NAMESPACES) {
+                    NamespaceOption(
+                        label = stringResource(R.string.label_all_namespaces),
+                        supporting = null,
+                        selected = selected.isEmpty(),
+                        role = role,
+                        onClick = { onSelectionChange(emptySet()) },
+                    )
+                }
+                items(visible, key = { it }) { namespace ->
+                    NamespaceOption(
+                        label = namespace,
+                        supporting = if (namespace == defaultNamespace) {
+                            stringResource(R.string.clusters_namespace_title)
+                        } else {
+                            null
+                        },
+                        selected = namespace in selected,
+                        role = role,
+                        onClick = {
+                            onSelectionChange(
+                                when {
+                                    !multiSelect -> setOf(namespace)
+                                    namespace in selected -> selected - namespace
+                                    else -> selected + namespace
+                                },
+                            )
+                        },
+                    )
+                }
+            }
+            if (multiSelect) {
+                Spacer(Modifier.size(Spacing.ItemGap))
+                // The sheet's one primary action, full width so it is never a small target in a corner.
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.SheetPadding),
+                ) {
+                    Text(stringResource(R.string.action_done))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One row of [NamespaceSheet]. The mark trails the name, so chosen and unchosen names share one
+ * left edge instead of the chosen one being pushed in by a leading icon.
+ */
+@Composable
+private fun NamespaceOption(
+    label: String,
+    supporting: String?,
+    selected: Boolean,
+    role: Role,
+    onClick: () -> Unit,
+) {
+    ListItem(
+        headlineContent = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingContent = supporting?.let { text -> { SecondaryText(text, maxLines = 1) } },
+        trailingContent = if (selected) {
+            {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        } else {
+            null
+        },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.selectable(selected = selected, role = role, onClick = onClick),
+    )
+}
+
+/** A list this long gets a search field; shorter ones are quicker to scan than to type into. */
+private const val NAMESPACE_SEARCH_THRESHOLD = 6
 
 /* -------------------------------------------------------------------------------------------- */
 /* Text primitives                                                                               */

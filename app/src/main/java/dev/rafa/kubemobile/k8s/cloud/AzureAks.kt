@@ -69,10 +69,17 @@ object AzureAksBackend : CloudBackend {
 
     private const val MILLIS_PER_SECOND = 1000L
 
-    override fun token(auth: CloudAuth, http: CloudHttp): CloudToken {
-        val serverId = auth.serverId?.takeIf { it.isNotBlank() } ?: CloudAuth.AKS_SERVER_ID
-        return signIn(auth, http, serverId + DEFAULT_SCOPE_SUFFIX)
-    }
+    /** Where a list gives up, so an answer that keeps naming a next page cannot keep the caller asking forever. */
+    private const val MAX_PAGES = 50
+
+    /** A tenant is a GUID or a verified domain. It becomes part of a URL, so nothing else is let through. */
+    private val TENANT = Regex("^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+
+    /** A managed cluster's resource id, which becomes the path of a request carrying a Resource Manager token. */
+    private const val RESOURCE_ID_PREFIX = "/subscriptions/"
+
+    override fun token(auth: CloudAuth, http: CloudHttp): CloudToken =
+        signIn(auth, http, CloudAuth.AKS_SERVER_ID + DEFAULT_SCOPE_SUFFIX)
 
     /**
      * The clusters in [CloudAuth.subscriptionId], or in every subscription the principal has a role
@@ -95,6 +102,8 @@ object AzureAksBackend : CloudBackend {
      * kubelogin, or holds a local account's credential on a cluster without Entra ID.
      */
     override fun resolve(cluster: ManagedCluster, http: CloudHttp): ManagedCluster {
+        // Appended to the host as it is: an id that is not a path would turn the host into something else.
+        if (!cluster.id.startsWith(RESOURCE_ID_PREFIX)) throw CloudException("${cluster.name} has no Azure resource id")
         val url = "${http.endpoints.azureManagement}${cluster.id}/$USER_CREDENTIAL_ACTION?api-version=$AKS_API_VERSION"
         // The action takes no parameters; an empty object is the body the shared client can send.
         val answer = http.postJson(url, JsonObject(emptyMap()), armHeaders(cluster.auth, http)) as? JsonObject
@@ -121,6 +130,7 @@ object AzureAksBackend : CloudBackend {
     private fun signIn(auth: CloudAuth, http: CloudHttp, scope: String): CloudToken {
         val missing = auth.missing
         if (missing.isNotEmpty()) throw CloudException("The Azure service principal is incomplete: ${missing.joinToString()}")
+        if (!TENANT.matches(auth.tenantId.orEmpty())) throw CloudException("Tenant ID is not valid; it is a GUID or a domain")
         val asked = http.now()
         val answer = http.postForm(
             "${http.endpoints.azureLogin}/${auth.tenantId}/$TOKEN_PATH",
@@ -148,14 +158,20 @@ object AzureAksBackend : CloudBackend {
     /**
      * Every item of a Resource Manager list. A long list comes in pages, each naming the next in
      * `nextLink`, a whole URL that already carries the `api-version` and the continuation token.
+     * The link is followed only while it stays on Resource Manager: the request carries a token
+     * for the whole subscription, and an answer does not get to say where that is sent.
      */
     private fun everyPage(http: CloudHttp, headers: Map<String, String>, first: String): List<JsonObject> {
         val items = ArrayList<JsonObject>()
+        val origin = "${http.endpoints.azureManagement.trimEnd('/')}/"
         var url: String? = first
-        while (url != null) {
+        var pages = 0
+        while (url != null && pages < MAX_PAGES) {
             val page = http.get(url, headers) as? JsonObject ?: throw CloudException("Azure answered with something that is not a list")
             page.arrayAt("value")?.forEach { if (it is JsonObject) items += it }
             url = page.str("nextLink")?.takeIf { it.isNotBlank() }
+            if (url != null && !url.startsWith(origin)) throw CloudException("Azure named a next page outside Resource Manager")
+            pages++
         }
         return items
     }
@@ -175,7 +191,7 @@ object AzureAksBackend : CloudBackend {
             status = signInObstacle(properties) ?: properties?.str("provisioningState").orEmpty(),
             server = host?.let { "https://$it:$API_SERVER_PORT" }.orEmpty(),
             caPem = null,
-            auth = auth.copy(clusterId = id, serverId = CloudAuth.AKS_SERVER_ID),
+            auth = auth.copy(clusterId = id),
         )
     }
 

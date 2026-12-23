@@ -17,7 +17,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /** A bearer token for a cluster's API server, and the moment it stops being accepted. */
-data class CloudToken(val value: String, val expiresAtMs: Long)
+data class CloudToken(val value: String, val expiresAtMs: Long) {
+    /** Never the token: one careless interpolation into a message would put it in a crash log. */
+    override fun toString(): String = "CloudToken(expiresAtMs=$expiresAtMs)"
+}
 
 /** A cluster as its provider lists it: enough to store it as a profile and sign in to it. */
 data class ManagedCluster(
@@ -138,6 +141,10 @@ class CloudHttp(
         const val USER_AGENT = "kubedeck/1.0 (android)"
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                // Every request here carries a credential or a signature. None of these APIs
+                // redirects, so an answer that tries to is refused rather than followed there.
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .callTimeout(45, TimeUnit.SECONDS)
@@ -153,6 +160,37 @@ object Cloud {
         CloudProvider.GOOGLE -> GoogleGkeBackend
         CloudProvider.AZURE -> AzureAksBackend
     }
+
+    /**
+     * [profile], which came from a kubeconfig, bound to the cluster its provider knows at that
+     * address, with the provider's own CA and certificate checking switched on.
+     *
+     * A kubeconfig says where the token goes: its `server`, under its CA, or under no checking at
+     * all. Whoever wrote the file could point that at a host of their own and wait for a
+     * credential to be typed in. So the address must be one the provider itself lists among
+     * [visible], the clusters the credential can see, and it is the provider's CA that is trusted
+     * from then on, not the file's.
+     */
+    fun adopt(profile: ClusterProfile, visible: List<ManagedCluster>, http: CloudHttp, backend: CloudBackend): ClusterProfile {
+        val wanted = hostOf(profile.server)
+        val listed = visible.firstOrNull { it.server.isNotBlank() && hostOf(it.server) == wanted }
+            ?: throw CloudException(
+                "This credential cannot see a cluster at $wanted. A cloud sign-in is only sent to an address its provider lists.",
+            )
+        val known = if (listed.caPem == null) backend.resolve(listed, http) else listed
+        return profile.copy(
+            cloud = known.auth,
+            caCertPem = known.caPem ?: profile.caCertPem,
+            insecureSkipTlsVerify = if (known.caPem != null) false else profile.insecureSkipTlsVerify,
+        )
+    }
+
+    /** The host of an API server address, compared without regard to case, port or path. */
+    private fun hostOf(server: String): String =
+        server.substringAfter("://").substringBefore('/').substringBefore('?').substringAfterLast('@').let { authority ->
+            // An IPv6 literal keeps its brackets and loses only the port after them.
+            if (authority.startsWith("[")) authority.substringBefore(']') + "]" else authority.substringBefore(':')
+        }.lowercase()
 
     /** The profile a listed cluster becomes. */
     fun profile(cluster: ManagedCluster, id: String, now: Long): ClusterProfile = ClusterProfile(
@@ -176,16 +214,17 @@ object CloudTokens {
     private const val MARGIN_MS = 60_000L
 
     @Volatile
-    var http: CloudHttp = CloudHttp()
+    internal var http: CloudHttp = CloudHttp()
 
     /** Who mints the tokens. Only tests put anything else here. */
     @Volatile
-    var backends: (CloudProvider) -> CloudBackend = Cloud::backend
+    internal var backends: (CloudProvider) -> CloudBackend = Cloud::backend
 
-    private val tokens = ConcurrentHashMap<String, CloudToken>()
+    /** A token and the credential it was minted with: a token for an edited credential is not reused. */
+    private class Held(val auth: CloudAuth, val token: CloudToken)
+
+    private val held = ConcurrentHashMap<String, Held>()
     private val locks = ConcurrentHashMap<String, Any>()
-
-    private fun key(profile: ClusterProfile): String = "${profile.id}|${profile.cloud.hashCode()}"
 
     /** The token to send for [profile]. Blocks on the provider when a new one is needed. */
     fun bearer(profile: ClusterProfile): String {
@@ -193,27 +232,27 @@ object CloudTokens {
         if (!auth.hasSecret) {
             throw CloudException("Add your ${auth.provider.label} credential to connect: ${auth.missing.joinToString()}")
         }
-        val key = key(profile)
-        fresh(key)?.let { return it.value }
+        fresh(profile.id, auth)?.let { return it.value }
         // One request to the provider however many calls are waiting for the token.
-        synchronized(locks.getOrPut(key) { Any() }) {
-            fresh(key)?.let { return it.value }
+        synchronized(locks.getOrPut(profile.id) { Any() }) {
+            fresh(profile.id, auth)?.let { return it.value }
             val token = backends(auth.provider).token(auth, http)
-            tokens[key] = token
+            held[profile.id] = Held(auth, token)
             return token.value
         }
     }
 
-    private fun fresh(key: String): CloudToken? = tokens[key]?.takeIf { it.expiresAtMs - http.now() > MARGIN_MS }
+    private fun fresh(profileId: String, auth: CloudAuth): CloudToken? =
+        held[profileId]?.takeIf { it.auth == auth && it.token.expiresAtMs - http.now() > MARGIN_MS }?.token
 
     /** The API server answered 401 to [sent]. Drops it, unless another call already replaced it. */
     fun rejected(profile: ClusterProfile, sent: String) {
-        val key = key(profile)
-        val current = tokens[key] ?: return
-        if (current.value == sent) tokens.remove(key, current)
+        val current = held[profile.id] ?: return
+        if (current.token.value == sent) held.remove(profile.id, current)
     }
 
     fun forget(profileId: String) {
-        tokens.keys.removeAll { it.startsWith("$profileId|") }
+        held.remove(profileId)
+        locks.remove(profileId)
     }
 }

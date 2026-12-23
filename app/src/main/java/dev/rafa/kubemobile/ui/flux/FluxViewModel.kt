@@ -3,6 +3,7 @@ package dev.rafa.kubemobile.ui.flux
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.rafa.kubemobile.data.ClusterSession
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.ApiResource
 import dev.rafa.kubemobile.k8s.bool
 import dev.rafa.kubemobile.k8s.resourceName
@@ -21,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.serialization.json.JsonObject
 
 /** The Flux kinds the dashboard looks for, in the order they are shown. */
@@ -81,13 +83,28 @@ class FluxViewModel(
     private val app: AppViewModel,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(FluxUiState())
+    // Starts as loading: before the first answer, "not installed" would be a guess.
+    private val _state = MutableStateFlow(FluxUiState(loading = true))
     val state: StateFlow<FluxUiState> = _state.asStateFlow()
 
     private var loadJob: Job? = null
 
+    /**
+     * The cluster the rows belong to. This view model is kept while its tab is in the background,
+     * so it can outlive a switch to another cluster; its rows must then not be acted on there.
+     */
+    private var clusterId: String? = null
+
     fun start() {
-        if (_state.value.sections.isEmpty()) load(initial = true)
+        val session = app.session ?: return
+        if (clusterId != session.profile.id) {
+            clusterId = session.profile.id
+            loadJob?.cancel()
+            _state.value = FluxUiState(loading = true)
+            load(initial = true)
+        } else if (_state.value.sections.isEmpty()) {
+            load(initial = true)
+        }
     }
 
     fun refresh() = load(initial = false)
@@ -97,7 +114,7 @@ class FluxViewModel(
     /** Reloads a single section after its error row was retried. */
     fun retrySection() = load(initial = false)
 
-    /** A future rollout ("All namespaces") is honoured by the per-namespace fallback in `list`. */
+    /** Reads every kind at once; each section keeps its own outcome. */
     private fun load(initial: Boolean) {
         val session: ClusterSession = app.session ?: return
         loadJob?.cancel()
@@ -111,20 +128,27 @@ class FluxViewModel(
                 section to app.catalog.forKind(section.kind, section.group)
             }
             val installed = resolved.any { it.second != null }
-            val sections = resolved.map { (section, resource) ->
-                if (resource == null) {
-                    // The CRD genuinely is not served: absence, not failure.
-                    FluxSectionState(section, null, emptyList())
-                } else {
-                    val attempt = runCatching { listAcrossNamespaces(session, resource, section.kind) }
-                    FluxSectionState(
-                        section = section,
-                        resource = resource,
-                        rows = attempt.getOrNull()?.first.orEmpty(),
-                        error = attempt.exceptionOrNull()?.toUiError(),
-                        partial = attempt.getOrNull()?.second == true,
-                    )
-                }
+            val gate = Semaphore(DASHBOARD_PARALLEL_REQUESTS)
+            val sections = coroutineScope {
+                resolved.map { (section, resource) ->
+                    async {
+                        if (resource == null) {
+                            // The CRD genuinely is not served: absence, not failure.
+                            FluxSectionState(section, null, emptyList())
+                        } else {
+                            val attempt = runCatchingCancellable {
+                                listRows(session, resource, section.kind, gate)
+                            }
+                            FluxSectionState(
+                                section = section,
+                                resource = resource,
+                                rows = attempt.getOrNull()?.first.orEmpty(),
+                                error = attempt.exceptionOrNull()?.toUiError(),
+                                partial = attempt.getOrNull()?.second == true,
+                            )
+                        }
+                    }
+                }.awaitAll()
             }
             _state.value = FluxUiState(
                 loading = false,
@@ -135,30 +159,14 @@ class FluxViewModel(
             )
         }
     }
-    private suspend fun listAcrossNamespaces(
+
+    private suspend fun listRows(
         session: ClusterSession,
         resource: ApiResource,
         kind: String,
+        gate: Semaphore,
     ): Pair<List<FluxRow>, Boolean> {
-        val namespaces = app.namespaces.value.takeIf { it.isNotEmpty() } ?: session.namespaces
-        val (items, partial) = if (!resource.namespaced) {
-            app.repository.list(session, resource, null, limit = 500).items to false
-        } else {
-            val clusterWide = runCatching { app.repository.list(session, resource, null, limit = 500) }
-            val direct = clusterWide.getOrNull()
-            if (direct != null) {
-                direct.items to false
-            } else {
-                if (namespaces.isEmpty()) throw clusterWide.exceptionOrNull()!!
-                val attempts = coroutineScope {
-                    namespaces.map { ns ->
-                        async { runCatching { app.repository.list(session, resource, ns, limit = 500).items } }
-                    }.awaitAll()
-                }
-                if (attempts.all { it.isFailure }) throw attempts.first().exceptionOrNull()!!
-                attempts.flatMap { it.getOrDefault(emptyList()) } to attempts.any { it.isFailure }
-            }
-        }
+        val (items, partial) = listAcrossNamespaces(app, session, resource, gate)
         val rows = items.map { item ->
             val objectHealth = Status.health(item, kind)
             FluxRow(
@@ -208,6 +216,16 @@ class FluxViewModel(
             runCatching { GitOps.setSuspended(session.connection, resource, row.name, namespace, suspended) }
                 .onSuccess {
                     onDone()
+                    app.notify(
+                        app.getApplication<android.app.Application>().getString(
+                            if (suspended) {
+                                dev.rafa.kubemobile.R.string.flux_suspend_done
+                            } else {
+                                dev.rafa.kubemobile.R.string.flux_resume_done
+                            },
+                            row.name,
+                        ),
+                    )
                     load(initial = false)
                 }
                 .onFailure { app.notify(it.shortMessage()) }

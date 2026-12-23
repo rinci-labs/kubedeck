@@ -1,27 +1,32 @@
 package dev.rafa.kubemobile.ui.helm
 
+import android.app.Application
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import dev.rafa.kubemobile.data.ClusterSession
+import dev.rafa.kubemobile.R
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.YamlIo
 import dev.rafa.kubemobile.ops.HelmOps
 import dev.rafa.kubemobile.ops.HelmRelease
+import dev.rafa.kubemobile.ops.HelmReleaseSummary
 import dev.rafa.kubemobile.ops.ManifestEntry
 import dev.rafa.kubemobile.ops.manifestEntries
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.UiError
 import dev.rafa.kubemobile.ui.shortMessage
 import dev.rafa.kubemobile.ui.toUiError
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 
 data class HelmListState(
-    val releases: List<HelmRelease> = emptyList(),
+    val releases: List<HelmReleaseSummary> = emptyList(),
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val error: UiError? = null,
@@ -44,12 +49,28 @@ class HelmViewModel(
 
     private var loadJob: Job? = null
 
+    /**
+     * The cluster the rows and the namespace choice belong to. This view model is kept while its
+     * tab is in the background, so it can outlive a switch to another cluster.
+     */
+    private var clusterId: String? = null
+
+    /**
+     * Called whenever the screen appears with a live session. The namespace choice is set up once
+     * per cluster: an empty choice is also what "all namespaces" looks like, so it cannot be the
+     * sign that nothing was chosen yet.
+     */
     fun start() {
-        if (_scope.value.isEmpty()) {
-            val profileNamespace = app.activeProfile?.namespace?.takeIf { it.isNotBlank() }
-            _scope.value = profileNamespace?.let { listOf(it) } ?: emptyList()
+        val session = app.session ?: return
+        if (clusterId != session.profile.id) {
+            clusterId = session.profile.id
+            loadJob?.cancel()
+            _scope.value = listOfNotNull(session.profile.namespace?.takeIf { it.isNotBlank() })
+            _state.value = HelmListState()
+            load(initial = true)
+        } else if (_state.value.releases.isEmpty()) {
+            load(initial = true)
         }
-        if (_state.value.releases.isEmpty()) load(initial = true)
     }
 
     fun setSearch(value: String) {
@@ -72,7 +93,7 @@ class HelmViewModel(
 
     fun retry() = load(initial = true)
 
-    fun visible(): List<HelmRelease> {
+    fun visible(): List<HelmReleaseSummary> {
         val query = _search.value.trim().lowercase()
         val releases = _state.value.releases
         if (query.isEmpty()) return releases
@@ -88,9 +109,8 @@ class HelmViewModel(
         val session = app.session ?: run {
             _state.value = HelmListState(
                 error = UiError(
-                    dev.rafa.kubemobile.R.string.error_missing_cluster,
-                    app.getApplication<android.app.Application>()
-                        .getString(dev.rafa.kubemobile.R.string.error_missing_cluster),
+                    R.string.error_missing_cluster,
+                    app.getApplication<Application>().getString(R.string.error_missing_cluster),
                     null,
                 ),
             )
@@ -104,7 +124,7 @@ class HelmViewModel(
         )
         loadJob = viewModelScope.launch {
             val scope = _scope.value.ifEmpty { listOf("") }
-            runCatching { HelmOps.listAll(session.connection, scope) }
+            runCatchingCancellable { HelmOps.listAll(session.connection, scope) }
                 .onSuccess {
                     _state.value = _state.value.copy(
                         releases = it,
@@ -132,8 +152,47 @@ class HelmViewModel(
 /* Detail                                                                                        */
 /* -------------------------------------------------------------------------------------------- */
 
+/** A value the user supplied, beside what the chart would have used without it. */
+data class ValueOverride(val key: String, val default: String?, val value: String)
+
+/**
+ * A text document split into lines once, for a view that draws it line by line instead of laying
+ * the whole text out at once.
+ */
+class CodeDocument(val text: String) {
+    /** The lines as drawn; [text] keeps the document whole for copying and sharing. */
+    val lines: List<String> = text.trimEnd('\n', '\r').lines().map { line ->
+        if (line.length > MAX_LINE_LENGTH) line.take(MAX_LINE_LENGTH) + "…" else line
+    }
+
+    /** The line with the most characters, which decides how wide the view has to be. */
+    val longestLine: String = lines.maxByOrNull { it.length }.orEmpty()
+
+    private companion object {
+        /**
+         * Characters drawn per line. A manifest can carry an embedded file as one line of several
+         * hundred thousand characters, which is slow to measure and wider than a layout may be.
+         */
+        const val MAX_LINE_LENGTH = 2_000
+    }
+}
+
+/**
+ * Everything the tabs draw for one revision. Building it parses YAML, so it is worked out off the
+ * main thread when the revision is selected rather than while the tab composes.
+ */
+class RevisionContent(
+    val overrides: List<ValueOverride>,
+    val entries: List<ManifestEntry>,
+    val manifest: CodeDocument,
+    val userValues: CodeDocument,
+    val chartValues: CodeDocument,
+)
+
 data class HelmDetailState(
     val release: HelmRelease? = null,
+    /** Derived from [release]; the two are always published together. */
+    val content: RevisionContent? = null,
     val history: List<HelmRelease> = emptyList(),
     val loading: Boolean = true,
     val error: UiError? = null,
@@ -150,36 +209,47 @@ class HelmDetailViewModel(
     val state: StateFlow<HelmDetailState> = _state.asStateFlow()
 
     private var loadJob: Job? = null
+    private var selectJob: Job? = null
+    private var uninstallJob: Job? = null
     private var namespace: String = ""
     private var releaseName: String = ""
 
-    fun start(namespace: String, name: String, revision: Int?) {
-        if (this.namespace == namespace && this.releaseName == name && _state.value.release != null) {
-            revision?.let { selectRevision(it) }
-            return
-        }
+    /**
+     * The cluster the shown release was read from. A screen restored with its tab can outlive a
+     * switch to another cluster, and must then neither show nor uninstall the old cluster's release.
+     */
+    private var clusterId: String? = null
+
+    /** Called whenever the screen appears with a live session; loads only what is not shown yet. */
+    fun start(namespace: String, name: String) {
+        val session = app.session ?: return
+        val sameRelease = clusterId == session.profile.id &&
+            this.namespace == namespace &&
+            releaseName == name
+        if (sameRelease && _state.value.release != null) return
+        if (!sameRelease) _state.value = HelmDetailState()
+        clusterId = session.profile.id
         this.namespace = namespace
-        this.releaseName = name
-        load(revision)
+        releaseName = name
+        load()
     }
 
-    fun load(revision: Int? = null) {
+    /** Reads every stored revision of this release and shows the newest. */
+    fun load() {
         val session = app.session ?: return
         loadJob?.cancel()
+        selectJob?.cancel()
         _state.value = _state.value.copy(loading = _state.value.release == null, error = null)
         loadJob = viewModelScope.launch {
-            runCatching {
-                val releases = HelmOps.listFor(session.connection, namespace)
-                    .filter { it.name == releaseName }
-                val history = releases.firstOrNull()?.let { HelmOps.history(session.connection, it) }.orEmpty()
-                val target = revision?.let { wanted -> history.firstOrNull { it.revision == wanted } }
-                    ?: history.firstOrNull()
-                    ?: releases.firstOrNull()
-                target to history
+            runCatchingCancellable {
+                val history = HelmOps.history(session.connection, namespace, releaseName)
+                val newest = history.firstOrNull()
+                Triple(history, newest, newest?.let { contentOf(it) })
             }
-                .onSuccess { (release, history) ->
+                .onSuccess { (history, release, content) ->
                     _state.value = _state.value.copy(
                         release = release,
+                        content = content,
                         history = history,
                         loading = false,
                         error = null,
@@ -191,20 +261,34 @@ class HelmDetailViewModel(
         }
     }
 
-    fun selectRevision(revision: Int) = load(revision)
+    /** Shows another stored revision. The history is already decoded, so nothing is downloaded. */
+    fun selectRevision(revision: Int) {
+        val target = _state.value.history.firstOrNull { it.revision == revision } ?: return
+        if (target === _state.value.release) return
+        selectJob?.cancel()
+        selectJob = viewModelScope.launch {
+            val content = contentOf(target)
+            _state.value = _state.value.copy(release = target, content = content)
+        }
+    }
 
-    fun entries(): List<ManifestEntry> = _state.value.release?.let { HelmOps.manifestEntries(it) }.orEmpty()
+    private suspend fun contentOf(release: HelmRelease): RevisionContent = withContext(Dispatchers.Default) {
+        RevisionContent(
+            overrides = overridesOf(release),
+            // A manifest that is not valid YAML still has to be readable as text.
+            entries = runCatching { HelmOps.manifestEntries(release) }.getOrDefault(emptyList()),
+            manifest = CodeDocument(release.manifest),
+            userValues = CodeDocument(release.userValues),
+            chartValues = CodeDocument(release.values),
+        )
+    }
 
-    fun userValues(): String = _state.value.release?.userValues.orEmpty()
-
-    fun chartValues(): String = _state.value.release?.values.orEmpty()
-
-    /** Diffs the two value documents so the Overview tab can flag what the user overrode. */
-    fun valueDiff(): List<Triple<String, String?, String?>> {
-        val defaults = parseFlat(chartValues())
-        val user = parseFlat(userValues())
-        val keys = (defaults.keys + user.keys).sorted()
-        return keys.map { key -> Triple(key, defaults[key], user[key]) }
+    /** The values the user set, each beside the chart default it replaces, ordered by key. */
+    private fun overridesOf(release: HelmRelease): List<ValueOverride> {
+        val user = parseFlat(release.userValues)
+        if (user.isEmpty()) return emptyList()
+        val defaults = parseFlat(release.values)
+        return user.keys.sorted().map { key -> ValueOverride(key, defaults[key], user.getValue(key)) }
     }
 
     private fun parseFlat(text: String): Map<String, String> {
@@ -224,18 +308,27 @@ class HelmDetailViewModel(
         return out
     }
 
-    fun uninstall(deleteResources: Boolean, onDone: (List<String>) -> Unit) {
-        val session: ClusterSession = app.session ?: return
+    /**
+     * Removes the shown release. The outcome lands in [state]: `uninstalled`, with whatever could
+     * not be deleted in `problems`. A clean removal is also announced, since the screen then closes.
+     */
+    fun uninstall(deleteResources: Boolean) {
+        val session = app.session ?: return
         val release = _state.value.release ?: return
-        viewModelScope.launch {
+        if (session.profile.id != clusterId || uninstallJob?.isActive == true) return
+        uninstallJob = viewModelScope.launch {
             val problems = runCatching {
                 HelmOps.uninstall(app.repository, session, release, deleteResources)
             }.getOrElse { error ->
                 app.notify(error.shortMessage())
                 return@launch
             }
+            if (problems.isEmpty()) {
+                app.notify(
+                    app.getApplication<Application>().getString(R.string.helm_uninstalled, release.name),
+                )
+            }
             _state.value = _state.value.copy(problems = problems, uninstalled = true)
-            onDone(problems)
         }
     }
 }

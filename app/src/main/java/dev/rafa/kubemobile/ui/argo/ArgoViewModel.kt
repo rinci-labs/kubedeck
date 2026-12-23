@@ -2,7 +2,9 @@ package dev.rafa.kubemobile.ui.argo
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.data.ClusterSession
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.ApiResource
 import dev.rafa.kubemobile.k8s.bool
 import dev.rafa.kubemobile.k8s.objAt
@@ -13,13 +15,18 @@ import dev.rafa.kubemobile.ops.ResourceHealth
 import dev.rafa.kubemobile.ops.Status
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.UiError
+import dev.rafa.kubemobile.ui.flux.DASHBOARD_PARALLEL_REQUESTS
+import dev.rafa.kubemobile.ui.flux.listAcrossNamespaces
 import dev.rafa.kubemobile.ui.shortMessage
 import dev.rafa.kubemobile.ui.toUiError
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.serialization.json.JsonObject
 
 val ARGO_CRD_NAMES = listOf(
@@ -62,13 +69,28 @@ class ArgoViewModel(
     private val app: AppViewModel,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(ArgoUiState())
+    // Starts as loading: before the first answer, "not installed" would be a guess.
+    private val _state = MutableStateFlow(ArgoUiState(loading = true))
     val state: StateFlow<ArgoUiState> = _state.asStateFlow()
 
     private var loadJob: Job? = null
 
+    /**
+     * The cluster the rows belong to. This view model is kept while its tab is in the background,
+     * so it can outlive a switch to another cluster; its rows must then not be acted on there.
+     */
+    private var clusterId: String? = null
+
     fun start() {
-        if (_state.value.applications.isEmpty() && _state.value.applicationSets.isEmpty()) load(initial = true)
+        val session = app.session ?: return
+        if (clusterId != session.profile.id) {
+            clusterId = session.profile.id
+            loadJob?.cancel()
+            _state.value = ArgoUiState(loading = true)
+            load(initial = true)
+        } else if (_state.value.applications.isEmpty() && _state.value.applicationSets.isEmpty()) {
+            load(initial = true)
+        }
     }
 
     fun refresh() = load(initial = false)
@@ -86,8 +108,17 @@ class ArgoViewModel(
         loadJob = viewModelScope.launch {
             val appsResource = app.catalog.forKind("Application", "argoproj.io")
             val setsResource = app.catalog.forKind("ApplicationSet", "argoproj.io")
-            val appsAttempt = appsResource?.let { resource -> runCatching { listRows(session, resource) } }
-            val setsAttempt = setsResource?.let { resource -> runCatching { listRows(session, resource) } }
+            val gate = Semaphore(DASHBOARD_PARALLEL_REQUESTS)
+            // Both kinds are read at once; each keeps its own outcome.
+            val (appsAttempt, setsAttempt) = coroutineScope {
+                val apps = async {
+                    appsResource?.let { resource -> runCatchingCancellable { listRows(session, resource, gate) } }
+                }
+                val sets = async {
+                    setsResource?.let { resource -> runCatchingCancellable { listRows(session, resource, gate) } }
+                }
+                apps.await() to sets.await()
+            }
             _state.value = ArgoUiState(
                 loading = false,
                 refreshing = false,
@@ -103,24 +134,12 @@ class ArgoViewModel(
         }
     }
 
-    private suspend fun listRows(session: ClusterSession, resource: ApiResource): Pair<List<ArgoRow>, Boolean> {
-        val namespaces = app.namespaces.value.takeIf { it.isNotEmpty() } ?: session.namespaces
-        val (items, partial) = if (!resource.namespaced) {
-            app.repository.list(session, resource, null, limit = 500).items to false
-        } else {
-            val clusterWide = runCatching { app.repository.list(session, resource, null, limit = 500) }
-            val direct = clusterWide.getOrNull()
-            if (direct != null) {
-                direct.items to false
-            } else {
-                if (namespaces.isEmpty()) throw clusterWide.exceptionOrNull()!!
-                val attempts = namespaces.map { ns ->
-                    runCatching { app.repository.list(session, resource, ns, limit = 500).items }
-                }
-                if (attempts.all { it.isFailure }) throw attempts.first().exceptionOrNull()!!
-                attempts.flatMap { it.getOrDefault(emptyList()) } to attempts.any { it.isFailure }
-            }
-        }
+    private suspend fun listRows(
+        session: ClusterSession,
+        resource: ApiResource,
+        gate: Semaphore,
+    ): Pair<List<ArgoRow>, Boolean> {
+        val (items, partial) = listAcrossNamespaces(app, session, resource, gate)
         return Pair(items.map { item ->
             ArgoRow(
                 kind = resource.kind,
@@ -157,6 +176,7 @@ class ArgoViewModel(
             runCatching { GitOps.argocdRefresh(session.connection, row.name, namespace, hard) }
                 .onSuccess {
                     onDone()
+                    announce(if (hard) R.string.argo_hard_refresh_requested else R.string.argo_refresh_requested)
                     load(initial = false)
                 }
                 .onFailure { app.notify(it.shortMessage()) }
@@ -170,6 +190,7 @@ class ArgoViewModel(
             runCatching { GitOps.argocdSync(session.connection, row.name, namespace, revision, prune, dryRun) }
                 .onSuccess {
                     onDone()
+                    announce(R.string.detail_argo_sync_done)
                     load(initial = false)
                 }
                 .onFailure { app.notify(it.shortMessage()) }
@@ -183,9 +204,15 @@ class ArgoViewModel(
             runCatching { GitOps.argocdTerminateOperation(session.connection, row.name, namespace) }
                 .onSuccess {
                     onDone()
+                    announce(R.string.detail_argo_terminated)
                     load(initial = false)
                 }
                 .onFailure { app.notify(it.shortMessage()) }
         }
+    }
+
+    /** One snackbar per successful action, so a tap that changed nothing visible is still answered. */
+    private fun announce(messageRes: Int) {
+        app.notify(app.getApplication<android.app.Application>().getString(messageRes))
     }
 }

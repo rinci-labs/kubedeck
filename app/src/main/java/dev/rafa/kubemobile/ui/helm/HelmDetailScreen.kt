@@ -1,8 +1,9 @@
 package dev.rafa.kubemobile.ui.helm
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -21,15 +23,16 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -52,27 +55,38 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.ops.HelmRelease
+import dev.rafa.kubemobile.ops.ManifestEntry
 import dev.rafa.kubemobile.ops.ResourceHealth
-import dev.rafa.kubemobile.ui.ListBottomPadding
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.KubeShapes
+import dev.rafa.kubemobile.ui.ListBottomPadding
 import dev.rafa.kubemobile.ui.Radius
+import dev.rafa.kubemobile.ui.Routes
+import dev.rafa.kubemobile.ui.SessionState
 import dev.rafa.kubemobile.ui.Spacing
 import dev.rafa.kubemobile.ui.cardGutter
-import dev.rafa.kubemobile.ui.components.ListDivider
+import dev.rafa.kubemobile.ui.components.BottomBarScreen
+import dev.rafa.kubemobile.ui.components.ConnectionGate
 import dev.rafa.kubemobile.ui.components.EmptyState
 import dev.rafa.kubemobile.ui.components.ErrorState
 import dev.rafa.kubemobile.ui.components.HealthChip
 import dev.rafa.kubemobile.ui.components.IconTile
 import dev.rafa.kubemobile.ui.components.KeyValueRow
+import dev.rafa.kubemobile.ui.components.ListDivider
 import dev.rafa.kubemobile.ui.components.LoadingState
 import dev.rafa.kubemobile.ui.components.MenuAction
 import dev.rafa.kubemobile.ui.components.MonoText
@@ -86,10 +100,14 @@ import dev.rafa.kubemobile.ui.components.TabStrip
 import dev.rafa.kubemobile.ui.copyToClipboard
 import dev.rafa.kubemobile.ui.fullTimestamp
 import dev.rafa.kubemobile.ui.humanAge
+import dev.rafa.kubemobile.ui.navigateToTop
 import dev.rafa.kubemobile.ui.screenViewModel
 import dev.rafa.kubemobile.ui.shareText
 
 private enum class HelmTab { OVERVIEW, NOTES, MANIFEST, HISTORY }
+
+/** The two ways the Manifest tab shows a revision: what it contains, or the text itself. */
+private enum class ManifestView { RESOURCES, YAML }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -101,18 +119,40 @@ fun HelmDetailScreen(
 ) {
     val vm = screenViewModel(app) { a, handle -> HelmDetailViewModel(a, handle) }
     val state by vm.state.collectAsStateWithLifecycle()
+    val sessionState by app.sessionState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var tab by remember { mutableStateOf(HelmTab.OVERVIEW) }
+    var manifestView by remember { mutableStateOf(ManifestView.RESOURCES) }
     var uninstallOpen by remember { mutableStateOf(false) }
-    var revisionPicker by remember { mutableStateOf(false) }
     var manifestQuery by remember { mutableStateOf("") }
+    var leaving by remember { mutableStateOf(false) }
 
-    LaunchedEffect(namespace, name) { vm.start(namespace, name, null) }
+    // Keyed on the session as well: a screen restored without a connection has nothing to load
+    // from, and must load by itself once the connection is back.
+    LaunchedEffect(namespace, name, sessionState) {
+        if (sessionState is SessionState.Ready) vm.start(namespace, name)
+    }
+
+    // Leaves once, however often it is asked to: a second pop would close the list underneath.
+    val leaveAfterUninstall: () -> Unit = {
+        if (!leaving) {
+            leaving = true
+            navController.previousBackStackEntry?.savedStateHandle?.set(HELM_LIST_STALE, true)
+            navController.popBackStack()
+        }
+    }
+
+    // A clean uninstall leaves nothing to look at here; the snackbar has already said so.
+    LaunchedEffect(state.uninstalled, state.problems) {
+        if (state.uninstalled && state.problems.isEmpty()) leaveAfterUninstall()
+    }
 
     val release = state.release
+    val content = state.content
+    val connected = sessionState is SessionState.Ready
 
-    Scaffold(
+    BottomBarScreen(
         topBar = {
             TopAppBar(
                 title = {
@@ -140,15 +180,6 @@ fun HelmDetailScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = { revisionPicker = true },
-                        enabled = state.history.size > 1,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.History,
-                            contentDescription = stringResource(R.string.label_history),
-                        )
-                    }
                     OverflowMenu(
                         actions = buildList {
                             add(
@@ -170,7 +201,7 @@ fun HelmDetailScreen(
                                     label = stringResource(R.string.action_uninstall),
                                     onClick = { uninstallOpen = true },
                                     destructive = true,
-                                    enabled = release != null,
+                                    enabled = release != null && connected && !state.uninstalled,
                                 ),
                             )
                         },
@@ -181,6 +212,14 @@ fun HelmDetailScreen(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when {
+                // First, as on every other screen: without a session nothing below can load, and
+                // a spinner would never end.
+                !connected -> ConnectionGate(
+                    state = sessionState,
+                    onRetry = { app.connectInBackground(it) },
+                    onGoToClusters = { navController.navigateToTop(Routes.CLUSTERS) },
+                )
+
                 state.loading && release == null -> LoadingState(label = stringResource(R.string.state_loading))
 
                 state.error != null && release == null -> ErrorState(
@@ -188,7 +227,7 @@ fun HelmDetailScreen(
                     onRetry = { vm.load() },
                 )
 
-                release == null -> EmptyState(
+                release == null || content == null -> EmptyState(
                     title = stringResource(R.string.helm_not_found),
                     body = stringResource(R.string.helm_empty_body),
                 )
@@ -223,17 +262,16 @@ fun HelmDetailScreen(
                         modifier = Modifier.padding(horizontal = Spacing.ScreenPadding),
                     )
                     when (tab) {
-                        HelmTab.OVERVIEW -> OverviewTab(vm = vm, release = release)
+                        HelmTab.OVERVIEW -> OverviewTab(release = release, content = content)
 
-                        HelmTab.NOTES -> YamlBlock(
+                        HelmTab.NOTES -> NotesBlock(
                             text = release.notes.ifBlank { stringResource(R.string.helm_notes_empty) },
-                            horizontal = false,
-                            scrollVertically = true,
                         )
 
                         HelmTab.MANIFEST -> ManifestTab(
-                            vm = vm,
-                            release = release,
+                            content = content,
+                            view = manifestView,
+                            onView = { manifestView = it },
                             query = manifestQuery,
                             onQuery = { manifestQuery = it },
                         )
@@ -251,8 +289,9 @@ fun HelmDetailScreen(
         }
     }
 
-    if (state.uninstalled) {
-        UninstallResultDialog(problems = state.problems, onDismiss = { })
+    // Only when something was left behind: there is then a list worth reading before leaving.
+    if (state.uninstalled && state.problems.isNotEmpty()) {
+        UninstallResultDialog(problems = state.problems, onDismiss = leaveAfterUninstall)
     }
 
     if (uninstallOpen) {
@@ -261,28 +300,7 @@ fun HelmDetailScreen(
             onDismiss = { uninstallOpen = false },
             onConfirm = { deleteResources ->
                 uninstallOpen = false
-                vm.uninstall(deleteResources) { problems ->
-                    app.notify(
-                        if (problems.isEmpty()) {
-                            app.getApplication<android.app.Application>()
-                                .getString(R.string.helm_uninstalled, name)
-                        } else {
-                            app.getApplication<android.app.Application>()
-                                .getString(R.string.helm_uninstall_problems, problems.size)
-                        },
-                    )
-                }
-            },
-        )
-    }
-
-    if (revisionPicker) {
-        HistoryPickerDialog(
-            history = state.history,
-            onDismiss = { revisionPicker = false },
-            onPick = { revision ->
-                revisionPicker = false
-                vm.selectRevision(revision.revision)
+                vm.uninstall(deleteResources)
             },
         )
     }
@@ -303,11 +321,13 @@ private fun HelmRelease.health(): ResourceHealth {
 /* -------------------------------------------------------------------------------------------- */
 
 @Composable
-private fun OverviewTab(vm: HelmDetailViewModel, release: HelmRelease) {
+private fun OverviewTab(release: HelmRelease, content: RevisionContent) {
     val context = LocalContext.current
-    val diff = remember(release.revision, release.secretName) { vm.valueDiff() }
-    val userValues = remember(release.revision) { vm.userValues() }
-    val chartValues = remember(release.revision) { vm.chartValues() }
+    val overrides = content.overrides
+    val userValuesScroll = rememberScrollState()
+    val userValuesWidth = rememberCodeWidth(content.userValues)
+    val chartValuesScroll = rememberScrollState()
+    val chartValuesWidth = rememberCodeWidth(content.chartValues)
 
     LazyColumn(contentPadding = PaddingValues(bottom = ListBottomPadding)) {
         item {
@@ -336,40 +356,37 @@ private fun OverviewTab(vm: HelmDetailViewModel, release: HelmRelease) {
                 )
             }
         }
-        if (diff.isNotEmpty()) {
+        if (overrides.isNotEmpty()) {
             item {
-                SectionHeader(
-                    stringResource(R.string.label_values),
-                    modifier = Modifier.clickable {
+                CopyableSectionHeader(
+                    title = stringResource(R.string.helm_overrides),
+                    onCopy = {
                         context.copyToClipboard(
                             "values",
-                            diff.joinToString("\n") { (key, defaults, user) ->
-                                "$key: default=${defaults ?: "-"} user=${user ?: "-"}"
-                            },
+                            overrides.joinToString("\n") { "${it.key}: default=${it.default ?: "-"} user=${it.value}" },
                         )
                     },
                 )
             }
-            itemsIndexed(diff) { index, (key, defaults, user) ->
-                val overridden = user != null && user != defaults
+            itemsIndexed(overrides) { index, entry ->
                 if (index > 0) {
                     ListDivider(Modifier.lazyGroupSegment(first = false, last = false))
                 }
                 Row(
                     Modifier
-                        .lazyGroupSegment(first = index == 0, last = index == diff.lastIndex)
+                        .lazyGroupSegment(first = index == 0, last = index == overrides.lastIndex)
                         .fillMaxWidth()
                         .padding(horizontal = Spacing.CardPadding, vertical = Spacing.ItemGap),
                     verticalAlignment = Alignment.Top,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        MonoText(key, fontSize = 11.sp)
-                        SecondaryText("default ${defaults ?: "—"}", maxLines = 1)
+                        MonoText(entry.key, fontSize = 11.sp)
+                        SecondaryText("default ${entry.default ?: "—"}", maxLines = 1)
                     }
                     MonoText(
-                        text = user ?: "—",
+                        text = entry.value,
                         fontSize = 11.sp,
-                        color = if (overridden) {
+                        color = if (entry.value != entry.default) {
                             MaterialTheme.colorScheme.primary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -378,30 +395,104 @@ private fun OverviewTab(vm: HelmDetailViewModel, release: HelmRelease) {
                 }
             }
         }
-        item {
-            SectionHeader(stringResource(R.string.label_user_values))
-            YamlBlock(
-                text = userValues.ifBlank { stringResource(R.string.helm_values_empty) },
-                horizontal = true,
+        if (content.userValues.text.isBlank()) {
+            item {
+                SectionHeader(stringResource(R.string.label_user_values))
+                SecondaryText(
+                    stringResource(R.string.helm_values_empty),
+                    modifier = Modifier.cardGutter(),
+                )
+            }
+        } else {
+            item {
+                CopyableSectionHeader(
+                    title = stringResource(R.string.label_user_values),
+                    onCopy = { context.copyToClipboard("values", content.userValues.text) },
+                )
+            }
+            codeLines(content.userValues, userValuesScroll, userValuesWidth)
+        }
+        if (content.chartValues.text.isNotBlank()) {
+            item {
+                CopyableSectionHeader(
+                    title = stringResource(R.string.label_values),
+                    onCopy = { context.copyToClipboard("values", content.chartValues.text) },
+                )
+            }
+            codeLines(content.chartValues, chartValuesScroll, chartValuesWidth)
+        }
+    }
+}
+
+/**
+ * A section title with a copy button beside it. The button is what says the section can be
+ * copied; a title that copies when tapped gives no sign that it does.
+ */
+@Composable
+private fun CopyableSectionHeader(title: String, onCopy: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        SectionHeader(title, Modifier.weight(1f))
+        IconButton(onClick = onCopy, modifier = Modifier.padding(end = Spacing.TightGap)) {
+            Icon(
+                imageVector = Icons.Filled.ContentCopy,
+                contentDescription = stringResource(R.string.action_copy_named, title),
+                modifier = Modifier.size(18.dp),
             )
         }
-        if (chartValues.isNotBlank()) {
-            item {
-                SectionHeader(stringResource(R.string.label_values))
-                YamlBlock(text = chartValues, horizontal = true)
-            }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ManifestTab(
+    content: RevisionContent,
+    view: ManifestView,
+    onView: (ManifestView) -> Unit,
+    query: String,
+    onQuery: (String) -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        // One view at a time, each with the whole height: two half-height panes left room for a
+        // handful of lines in either.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.ScreenPadding),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
+        ) {
+            FilterChip(
+                shape = KubeShapes.Pill,
+                selected = view == ManifestView.RESOURCES,
+                onClick = { onView(ManifestView.RESOURCES) },
+                label = { Text(stringResource(R.string.helm_manifest_resources)) },
+            )
+            FilterChip(
+                shape = KubeShapes.Pill,
+                selected = view == ManifestView.YAML,
+                onClick = { onView(ManifestView.YAML) },
+                label = { Text(stringResource(R.string.label_yaml)) },
+            )
+        }
+        when (view) {
+            ManifestView.RESOURCES -> ManifestResources(content.entries, query, onQuery)
+            ManifestView.YAML -> ManifestYaml(content.manifest)
         }
     }
 }
 
 @Composable
-private fun ManifestTab(
-    vm: HelmDetailViewModel,
-    release: HelmRelease,
+private fun ManifestResources(
+    entries: List<ManifestEntry>,
     query: String,
     onQuery: (String) -> Unit,
 ) {
-    val entries = remember(release.revision) { vm.entries() }
+    if (entries.isEmpty()) {
+        EmptyState(
+            title = stringResource(R.string.label_manifest),
+            body = stringResource(R.string.helm_manifest_empty),
+        )
+        return
+    }
     val filtered = remember(query, entries) {
         if (query.isBlank()) {
             entries
@@ -418,10 +509,19 @@ private fun ManifestTab(
             placeholder = stringResource(R.string.label_search_manifest),
             modifier = Modifier.cardGutter(),
         )
-        if (filtered.isNotEmpty()) {
-            SectionHeader(stringResource(R.string.helm_entries))
+        if (filtered.isEmpty()) {
+            EmptyState(
+                title = stringResource(R.string.state_no_matches),
+                body = stringResource(R.string.helm_manifest_no_matches, query),
+                actionLabel = stringResource(R.string.action_clear),
+                onAction = { onQuery("") },
+            )
+        } else {
             // One rounded group, drawn per item so a chart with hundreds of objects stays lazy.
-            LazyColumn(Modifier.weight(1f)) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = Spacing.RowVertical, bottom = ListBottomPadding),
+            ) {
                 itemsIndexed(filtered) { index, entry ->
                     if (index > 0) {
                         ListDivider(Modifier.lazyGroupSegment(first = false, last = false))
@@ -442,17 +542,25 @@ private fun ManifestTab(
                 }
             }
         }
-        if (release.manifest.isBlank()) {
-            EmptyState(
-                title = stringResource(R.string.label_manifest),
-                body = stringResource(R.string.helm_manifest_empty),
-            )
-        } else {
-            SectionHeader(stringResource(R.string.label_manifest))
-            Box(Modifier.weight(1f)) {
-                YamlBlock(text = release.manifest, horizontal = true, scrollVertically = true)
-            }
-        }
+    }
+}
+
+@Composable
+private fun ManifestYaml(manifest: CodeDocument) {
+    if (manifest.text.isBlank()) {
+        EmptyState(
+            title = stringResource(R.string.label_manifest),
+            body = stringResource(R.string.helm_manifest_empty),
+        )
+        return
+    }
+    val scroll = rememberScrollState()
+    val width = rememberCodeWidth(manifest)
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = Spacing.RowVertical, bottom = ListBottomPadding),
+    ) {
+        codeLines(manifest, scroll, width)
     }
 }
 
@@ -501,21 +609,9 @@ private fun HistoryTab(
     }
 }
 
-/**
- * A monospace YAML/text panel.
- *
- * [scrollVertically] must stay false inside a `LazyColumn` item: the item's height constraint is
- * infinite, and nesting `verticalScroll` under it throws
- * `IllegalStateException: Vertically scrollable component was measured with an infinity maximum
- * height constraints`. Only pass true when the parent imposes a bounded height (for example a
- * `Box(Modifier.weight(1f))`).
- */
+/** The release notes: selectable text in a rounded pane that scrolls on its own. */
 @Composable
-private fun YamlBlock(
-    text: String,
-    horizontal: Boolean,
-    scrollVertically: Boolean = false,
-) {
+private fun NotesBlock(text: String) {
     // A rounded code pane inside the screen gutter, on the raised surface with a hairline, so it
     // reads as boxed content like every other card rather than a slab across the screen.
     Surface(
@@ -526,13 +622,10 @@ private fun YamlBlock(
             .fillMaxWidth()
             .cardGutter(),
     ) {
-        val vertical = rememberScrollState()
-        val horizontalState = rememberScrollState()
         SelectionContainer {
             Box(
                 Modifier
-                    .then(if (horizontal) Modifier.horizontalScroll(horizontalState) else Modifier)
-                    .then(if (scrollVertically) Modifier.verticalScroll(vertical) else Modifier)
+                    .verticalScroll(rememberScrollState())
                     .padding(Spacing.CardPadding),
             ) {
                 MonoText(text, fontSize = 11.sp)
@@ -540,6 +633,82 @@ private fun YamlBlock(
         }
     }
 }
+
+/* -------------------------------------------------------------------------------------------- */
+/* Long documents, one line per lazy item                                                        */
+/* -------------------------------------------------------------------------------------------- */
+
+/** The type of every line of a manifest or values document; the same face `MonoText` draws at 11 sp. */
+private val CodeStyle = TextStyle(
+    fontFamily = FontFamily.Monospace,
+    fontSize = 11.sp,
+    lineHeight = 11.sp * 1.35f,
+)
+
+/**
+ * Added to the measured width of the longest line. The longest line is picked by character count,
+ * and a shorter line with wider glyphs may need a little more than it.
+ */
+private val CodeWidthSlack = 24.dp
+
+/**
+ * The width every line of [document] is drawn at: that of its longest line. All lines share one
+ * horizontal scroll position, which only holds together while they are equally wide.
+ */
+@Composable
+private fun rememberCodeWidth(document: CodeDocument): Dp {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    return remember(document, density) {
+        val longest = measurer.measure(
+            text = document.longestLine,
+            style = CodeStyle,
+            softWrap = false,
+            maxLines = 1,
+        )
+        with(density) { longest.size.width.toDp() } + CodeWidthSlack
+    }
+}
+
+/**
+ * Emits [document] as one lazy item per line, joined into a single rounded pane.
+ *
+ * A manifest can run to thousands of lines; as one text block all of them are measured before the
+ * first is drawn. Here only the lines on screen exist. They scroll sideways together through
+ * [scroll], and [width] comes from [rememberCodeWidth]. Text cannot be selected across lines this
+ * way, which is why each document also has a copy action.
+ */
+private fun LazyListScope.codeLines(document: CodeDocument, scroll: ScrollState, width: Dp) {
+    val lines = document.lines
+    itemsIndexed(lines, contentType = { _, _ -> CODE_LINE_CONTENT }) { index, line ->
+        val first = index == 0
+        val last = index == lines.lastIndex
+        Box(
+            Modifier
+                .lazyGroupSegment(first = first, last = last)
+                .fillMaxWidth()
+                .horizontalScroll(scroll)
+                .padding(
+                    start = Spacing.CardPadding,
+                    end = Spacing.CardPadding,
+                    top = if (first) Spacing.ChipPadding else 0.dp,
+                    bottom = if (last) Spacing.ChipPadding else 0.dp,
+                ),
+        ) {
+            Text(
+                text = line,
+                modifier = Modifier.width(width),
+                style = CodeStyle,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
+        }
+    }
+}
+
+/** Lets the lazy list reuse one line's composition for the next line scrolled in. */
+private const val CODE_LINE_CONTENT = "code-line"
 
 /**
  * Draws one item of a lazily rendered `ListGroup`: the rounded raised card with its hairline,
@@ -624,65 +793,26 @@ private fun UninstallDialog(
     )
 }
 
+/** What an uninstall could not remove. Closing it by any means leaves the screen with it. */
 @Composable
 private fun UninstallResultDialog(problems: List<String>, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(
-                if (problems.isEmpty()) {
-                    stringResource(R.string.action_uninstall)
-                } else {
-                    stringResource(R.string.helm_uninstall_problems, problems.size)
-                },
-            )
+            Text(pluralStringResource(R.plurals.helm_uninstall_problem_count, problems.size, problems.size))
         },
         text = {
-            if (problems.isEmpty()) {
-                Text(stringResource(R.string.action_done))
-            } else {
-                LazyColumn(Modifier.padding(top = Spacing.RowVertical)) {
-                    items(problems) { problem ->
-                        Row(Modifier.padding(vertical = 2.dp)) {
-                            Text("• ", color = MaterialTheme.colorScheme.error)
-                            Text(problem, style = MaterialTheme.typography.bodySmall)
-                        }
+            LazyColumn(Modifier.padding(top = Spacing.RowVertical)) {
+                items(problems) { problem ->
+                    Row(Modifier.padding(vertical = 2.dp)) {
+                        Text("• ", color = MaterialTheme.colorScheme.error)
+                        Text(problem, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_ok)) }
-        },
-    )
-}
-
-@Composable
-private fun HistoryPickerDialog(
-    history: List<HelmRelease>,
-    onDismiss: () -> Unit,
-    onPick: (HelmRelease) -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.label_history)) },
-        text = {
-            LazyColumn(Modifier.fillMaxWidth()) {
-                items(history, key = { it.secretName }) { revision ->
-                    ListItem(
-                        headlineContent = {
-                            Text(stringResource(R.string.label_history_revision, revision.revision))
-                        },
-                        supportingContent = { SecondaryText(revision.status) },
-                        // Sit on the dialog's own surface instead of painting a mismatched band.
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        modifier = Modifier.clickable { onPick(revision) },
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
         },
     )
 }

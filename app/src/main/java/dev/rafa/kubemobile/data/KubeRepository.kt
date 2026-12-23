@@ -11,9 +11,13 @@ import dev.rafa.kubemobile.k8s.KubeList
 import dev.rafa.kubemobile.k8s.arrayAt
 import dev.rafa.kubemobile.k8s.objAt
 import dev.rafa.kubemobile.k8s.str
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -22,11 +26,27 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
+/**
+ * Whether two versions of a cluster's profile reach the API server and sign in to it the same way.
+ * A name, a default namespace or a timestamp can change under a session without it noticing. Any
+ * other difference means the client, and what was discovered through it, belong to the old values.
+ */
+internal fun ClusterProfile.connectsLike(other: ClusterProfile): Boolean =
+    this == other.copy(
+        name = name,
+        contextName = contextName,
+        namespace = namespace,
+        source = source,
+        createdAt = createdAt,
+        lastUsedAt = lastUsedAt,
+    )
+
 /** A live connection plus its discovery snapshot and the namespaces it can see. */
 class ClusterSession(
     val profile: ClusterProfile,
     val connection: KubeConnection,
-    var catalog: ApiCatalog = ApiCatalog.EMPTY,
+    /** Written by discovery on a background thread, read by every screen. */
+    @Volatile var catalog: ApiCatalog = ApiCatalog.EMPTY,
 ) {
     var namespaces: List<String> = emptyList()
         private set
@@ -49,58 +69,96 @@ internal class NamespacedRepository(private val connection: KubeConnection) {
 }
 
 /**
- * Central access point for every cluster operation the app performs. Owns the connection cache,
- * discovery snapshots and list caches so navigation stays instant and requests stay bounded.
+ * Central access point for every cluster operation the app performs. Owns the sessions and their
+ * discovery snapshots, so switching back to a cluster costs no new handshake or discovery.
+ *
+ * [refreshScope] runs the discovery refreshes that outlive the call which started them.
  */
 class KubeRepository(
     private val context: android.content.Context,
+    private val refreshScope: CoroutineScope,
     private val clientFactory: ClientFactory = ClientFactory.shared,
 ) {
 
-    private val connectionLock = Mutex()
-    private val connections = HashMap<String, KubeConnection>()
+    /** Guarded by itself: it is read and changed from the main thread and from IO threads. */
     private val sessions = HashMap<String, ClusterSession>()
     private val catalogFiles = File(context.filesDir, "discovery").apply { mkdirs() }
 
-    private class ListCacheEntry(val list: KubeList, val fetchedAt: Long)
-    private val listCache = HashMap<String, ListCacheEntry>()
-    private val listCacheLock = Mutex()
+    private val _catalogRefreshed = MutableSharedFlow<ClusterSession>(extraBufferCapacity = REFRESH_BUFFER)
+
+    /**
+     * Sessions whose [ClusterSession.catalog] was replaced after they were handed out, because a
+     * background refresh found the cluster serving something else than the stored snapshot said.
+     */
+    val catalogRefreshed: SharedFlow<ClusterSession> = _catalogRefreshed.asSharedFlow()
+
+    private fun catalogFile(clusterId: String): File = File(catalogFiles, "$clusterId.json")
 
     /** Returns (or creates) the session for a profile, loading discovery on first use. */
     suspend fun session(profile: ClusterProfile, forceDiscovery: Boolean = false): ClusterSession =
         withContext(Dispatchers.IO) {
-            val existing = connectionLock.withLock { sessions[profile.id] }
-            if (existing != null && !forceDiscovery && existing.catalog !== ApiCatalog.EMPTY) return@withContext existing
+            // Same cluster, but a new address, TLS setting or credential: a session built for the
+            // old values must not answer for the new ones.
+            val outdated = synchronized(sessions) { sessions[profile.id] }
+                ?.takeIf { !it.profile.connectsLike(profile) }
+            if (outdated != null) invalidate(profile.id)
 
-            val session = connectionLock.withLock {
-                sessions.getOrPut(profile.id) {
-                    val connection = connections.getOrPut(profile.id) { KubeConnection(profile, clientFactory) }
-                    ClusterSession(profile, connection)
-                }
+            val session = synchronized(sessions) {
+                sessions.getOrPut(profile.id) { ClusterSession(profile, KubeConnection(profile, clientFactory)) }
             }
-
-            if (forceDiscovery || session.catalog === ApiCatalog.EMPTY) {
-                session.catalog = loadCatalog(session, forceDiscovery)
-            }
+            if (forceDiscovery || session.catalog === ApiCatalog.EMPTY) loadCatalog(session, forceDiscovery)
             session
         }
 
-    private suspend fun loadCatalog(session: ClusterSession, force: Boolean): ApiCatalog {
-        val file = File(catalogFiles, "${session.profile.id}.json")
-        if (!force && file.isFile && System.currentTimeMillis() - file.lastModified() < CATALOG_TTL_MS) {
-            runCatching { decodeCatalog(file.readText()) }.getOrNull()?.let { return it }
+    /**
+     * Gives a session its catalog. A stored snapshot is used whatever its age, so a cluster that
+     * was opened before is usable at once; past [CATALOG_TTL_MS] it is also checked against the
+     * cluster in the background. Only a first visit, or a forced reload, waits for discovery.
+     */
+    private suspend fun loadCatalog(session: ClusterSession, force: Boolean) {
+        val file = catalogFile(session.profile.id)
+        val stored = if (force) null else readCatalog(file)
+        if (stored != null) {
+            session.catalog = stored
+            // Started only now that the snapshot is in place, so the refresh can only replace it.
+            if (System.currentTimeMillis() - file.lastModified() >= CATALOG_TTL_MS) refreshInBackground(session)
+            return
         }
         val catalog = try {
             Discovery.load(session.connection)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             // Offline or forbidden discovery: fall back to a cached snapshot if one exists.
-            if (file.isFile) {
-                runCatching { decodeCatalog(file.readText()) }.getOrNull()?.let { return it }
-            }
-            throw e
+            session.catalog = readCatalog(file) ?: throw e
+            return
         }
         runCatching { file.writeText(encodeCatalog(catalog)) }
-        return catalog
+        session.catalog = catalog
+    }
+
+    private fun readCatalog(file: File): ApiCatalog? =
+        if (file.isFile) runCatching { decodeCatalog(file.readText()) }.getOrNull() else null
+
+    /**
+     * Runs discovery for a session that was started from an expired snapshot. A failure changes
+     * nothing: the snapshot stays in use, as it would have if discovery had failed up front.
+     */
+    private fun refreshInBackground(session: ClusterSession) {
+        refreshScope.launch(Dispatchers.IO) {
+            val fresh = runCatchingCancellable { Discovery.load(session.connection) }.getOrNull() ?: return@launch
+            val clusterId = session.profile.id
+            synchronized(sessions) {
+                // The cluster was removed or its settings changed while the answer was on its way:
+                // what came back describes a session nobody holds, and must not be stored.
+                if (sessions[clusterId] !== session) return@launch
+                runCatching { catalogFile(clusterId).writeText(encodeCatalog(fresh)) }
+            }
+            if (fresh != session.catalog) {
+                session.catalog = fresh
+                _catalogRefreshed.tryEmit(session)
+            }
+        }
     }
 
     private fun encodeCatalog(catalog: ApiCatalog): String = buildJsonObject {
@@ -166,23 +224,42 @@ class KubeRepository(
         return ApiCatalog(coreVersions, groups, resources)
     }
 
+    /**
+     * Forgets what was built for a cluster: its session, its HTTP clients and its stored discovery.
+     * For when the credentials or TLS settings changed, the cluster was removed, or the user asked
+     * for discovery to be reloaded. Changing an object in the cluster is no reason to call this.
+     *
+     * Without an id, the sessions and clients of every cluster go; stored discovery is kept.
+     */
     fun invalidate(clusterId: String? = null) {
-        synchronized(listCache) {
-            if (clusterId == null) listCache.clear()
-            else listCache.keys.filter { it.startsWith("$clusterId|") }.forEach { listCache.remove(it) }
-        }
-        clientFactory.invalidate()
-        if (clusterId == null) {
-            synchronized(connections) {
-                connections.clear()
+        clientFactory.invalidate(clusterId)
+        synchronized(sessions) {
+            if (clusterId == null) {
                 sessions.clear()
-            }
-        } else {
-            synchronized(connections) {
-                connections.remove(clusterId)
+            } else {
                 sessions.remove(clusterId)
+                catalogFile(clusterId).delete()
             }
-            File(catalogFiles, "$clusterId.json").delete()
+        }
+    }
+
+    /**
+     * Called after a successful change to an object of [resource]. Only a CustomResourceDefinition
+     * or an APIService adds or removes API resources; after one changed, the stored snapshot no
+     * longer describes the cluster, so the next session discovers it again. Any other object leaves
+     * discovery, the session and the clients as they are.
+     */
+    private fun discoveryMayHaveChanged(session: ClusterSession, resource: ApiResource) {
+        val definesApis = when (resource.group) {
+            "apiextensions.k8s.io" -> resource.name == "customresourcedefinitions"
+            "apiregistration.k8s.io" -> resource.name == "apiservices"
+            else -> false
+        }
+        if (!definesApis) return
+        val clusterId = session.profile.id
+        synchronized(sessions) {
+            sessions.remove(clusterId)
+            catalogFile(clusterId).delete()
         }
     }
 
@@ -198,7 +275,6 @@ class KubeRepository(
         fieldSelector: String? = null,
         limit: Int = 500,
         continueToken: String? = null,
-        useCache: Boolean = false,
     ): KubeList = withContext(Dispatchers.IO) {
         val query = buildMap {
             limit.takeIf { it > 0 }?.let { put("limit", it.toString()) }
@@ -206,17 +282,7 @@ class KubeRepository(
             fieldSelector?.takeIf { it.isNotBlank() }?.let { put("fieldSelector", it) }
             continueToken?.let { put("continue", it) }
         }
-        val cacheKey = "${session.profile.id}|${resource.qualified}|${namespace.orEmpty()}|${labelSelector.orEmpty()}|${fieldSelector.orEmpty()}"
-        if (useCache && continueToken == null) {
-            val cached = listCacheLock.withLock { listCache[cacheKey] }
-            if (cached != null && System.currentTimeMillis() - cached.fetchedAt < LIST_TTL_MS) return@withContext cached.list
-        }
-
-        val result = KubeList.from(session.connection.get(resource.basePath(namespace), query))
-        if (continueToken == null) {
-            listCacheLock.withLock { listCache[cacheKey] = ListCacheEntry(result, System.currentTimeMillis()) }
-        }
-        result
+        KubeList.from(session.connection.get(resource.basePath(namespace), query))
     }
 
     suspend fun get(session: ClusterSession, resource: ApiResource, name: String, namespace: String? = null): JsonObject =
@@ -232,9 +298,10 @@ class KubeRepository(
         val kind = obj.str("kind").orEmpty()
         val resource = session.catalog.forKind(kind) ?: error("Unknown kind $kind")
         val effectiveNamespace = namespace ?: obj.str("metadata/namespace")
-        invalidate(session.profile.id)
-        return session.connection.post(resource.collectionPath(effectiveNamespace), obj) as? JsonObject
+        val created = session.connection.post(resource.collectionPath(effectiveNamespace), obj) as? JsonObject
             ?: JsonObject(emptyMap())
+        discoveryMayHaveChanged(session, resource)
+        return created
     }
 
     suspend fun apply(session: ClusterSession, obj: JsonObject): ApplyOutcome {
@@ -243,8 +310,7 @@ class KubeRepository(
         val name = obj.str("metadata/name") ?: error("metadata.name is required")
         val resource = session.catalog.forKind(kind) ?: error("Unknown kind $kind")
         val namespace = obj.str("metadata/namespace")
-        invalidate(session.profile.id)
-        return try {
+        val outcome = try {
             val created = session.connection.post(
                 resource.collectionPath(namespace),
                 obj,
@@ -255,6 +321,8 @@ class KubeRepository(
             val updated = session.connection.put("${resource.basePath(namespace)}/$name", obj)
             ApplyOutcome.Updated(updated as? JsonObject ?: obj)
         }
+        discoveryMayHaveChanged(session, resource)
+        return outcome
     }
 
     suspend fun replace(session: ClusterSession, obj: JsonObject): JsonObject {
@@ -262,8 +330,9 @@ class KubeRepository(
         val name = obj.str("metadata/name") ?: error("metadata.name is required")
         val namespace = obj.str("metadata/namespace")
         val resource = session.catalog.forKind(kind) ?: error("Unknown kind $kind")
-        invalidate(session.profile.id)
-        return session.connection.put("${resource.basePath(namespace)}/$name", obj) as? JsonObject ?: obj
+        val replaced = session.connection.put("${resource.basePath(namespace)}/$name", obj) as? JsonObject ?: obj
+        discoveryMayHaveChanged(session, resource)
+        return replaced
     }
 
     suspend fun delete(
@@ -280,8 +349,8 @@ class KubeRepository(
                 put("gracePeriodSeconds", JsonPrimitive(it))
             }
         }
-        invalidate(session.profile.id)
         session.connection.delete("${resource.basePath(namespace)}/$name", body)
+        discoveryMayHaveChanged(session, resource)
     }
 
     /** Merge-patches a single field path on an object. */
@@ -294,17 +363,17 @@ class KubeRepository(
         value: JsonElement,
     ): JsonObject {
         val body = buildJsonObject { put(field, value) }
-        invalidate(session.profile.id)
-        return session.connection.patch(
+        val patched = session.connection.patch(
             "${resource.basePath(namespace)}/$name",
             body,
             KubeConnection.MERGE_PATCH,
         ) as? JsonObject ?: JsonObject(emptyMap())
+        discoveryMayHaveChanged(session, resource)
+        return patched
     }
 
     /** Sets `spec.replicas` through the `scale` subresource so HPA-managed workloads stay sane. */
     suspend fun scale(session: ClusterSession, resource: ApiResource, name: String, namespace: String?, replicas: Int) {
-        invalidate(session.profile.id)
         val body = buildJsonObject {
             put("apiVersion", JsonPrimitive("autoscaling/v1"))
             put("kind", JsonPrimitive("Scale"))
@@ -334,7 +403,6 @@ class KubeRepository(
                 })
             })
         }
-        invalidate(session.profile.id)
         session.connection.patch(
             "${resource.basePath(namespace)}/$name",
             body,
@@ -359,8 +427,11 @@ class KubeRepository(
     }
 
     companion object {
+        /** How long a stored discovery snapshot is trusted without asking the cluster again. */
         private const val CATALOG_TTL_MS = 10 * 60 * 1000L
-        private const val LIST_TTL_MS = 20_000L
+
+        /** Refreshes that may wait for their collector; one per cluster opened in quick succession. */
+        private const val REFRESH_BUFFER = 8
     }
 }
 

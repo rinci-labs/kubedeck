@@ -10,9 +10,13 @@ import dev.rafa.kubemobile.config.CloudAuth
 import dev.rafa.kubemobile.config.ClusterProfile
 import dev.rafa.kubemobile.config.KeystoreCrypto
 import dev.rafa.kubemobile.k8s.KubeJson
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 
 private val Context.clusterDataStore: DataStore<Preferences> by preferencesDataStore(name = "clusters")
@@ -20,33 +24,47 @@ private val Context.clusterDataStore: DataStore<Preferences> by preferencesDataS
 /**
  * Encrypted-at-rest store for cluster profiles. The payload is AES-GCM encrypted with a
  * hardware-backed key, so `adb backup` / rooted dumps expose nothing usable.
+ *
+ * Every read and write of the profiles goes through the keystore, which can take long enough to
+ * drop frames, so all of it runs on [Dispatchers.IO] whatever thread the caller is on.
  */
 class ClusterStore(private val context: Context) {
 
     private val profilesKey = stringPreferencesKey("profiles.v1")
     private val activeKey = stringPreferencesKey("active.v1")
 
-    val profiles: Flow<List<ClusterProfile>> = context.clusterDataStore.data.map { prefs ->
-        decode(prefs[profilesKey])
-    }
+    /**
+     * The stored clusters. The encrypted text is compared before it is decrypted, so a write that
+     * only moves the active cluster costs no keystore call.
+     */
+    val profiles: Flow<List<ClusterProfile>> = context.clusterDataStore.data
+        .map { prefs -> prefs[profilesKey] }
+        .distinctUntilChanged()
+        .map { encoded -> decode(encoded) }
+        .flowOn(Dispatchers.IO)
 
     val activeId: Flow<String?> = context.clusterDataStore.data.map { it[activeKey] }
 
     suspend fun snapshot(): List<ClusterProfile> = profiles.first()
 
-    suspend fun activeProfile(): ClusterProfile? {
+    suspend fun activeProfile(): ClusterProfile? = withContext(Dispatchers.IO) {
         val prefs = context.clusterDataStore.data.first()
         val list = decode(prefs[profilesKey])
         val id = prefs[activeKey]
-        return list.firstOrNull { it.id == id } ?: list.firstOrNull()
+        list.firstOrNull { it.id == id } ?: list.firstOrNull()
     }
 
     suspend fun setActive(id: String) {
         context.clusterDataStore.edit { it[activeKey] = id }
     }
 
-    suspend fun touch(id: String) {
-        mutate { list -> list.map { if (it.id == id) it.copy(lastUsedAt = System.currentTimeMillis()) else it } }
+    /**
+     * Records that a cluster was just opened: it becomes the active one and its last use is
+     * stamped, in a single write so the store is decrypted and encrypted once, not twice.
+     */
+    suspend fun markUsed(id: String) {
+        val now = System.currentTimeMillis()
+        mutate(activate = id) { list -> list.map { if (it.id == id) it.copy(lastUsedAt = now) else it } }
     }
 
     /**
@@ -62,11 +80,10 @@ class ClusterStore(private val context: Context) {
                 val key = identity(profile)
                 val previous = byIdentity[key]
                 val resolved = if (previous != null) {
-                    profile.copy(
+                    keepSignIn(profile, previous).copy(
                         id = previous.id,
                         createdAt = previous.createdAt,
                         lastUsedAt = System.currentTimeMillis(),
-                        cloud = keepSecret(profile.cloud, previous.cloud),
                     )
                 } else {
                     profile.copy(
@@ -91,26 +108,49 @@ class ClusterStore(private val context: Context) {
     }
 
     /**
-     * A kubeconfig never carries the provider credential, so importing one again over a cluster
-     * that already has it must not wipe what the user typed in.
+     * A kubeconfig never carries the provider credential, so importing one again over a managed
+     * cluster that already has it must not wipe what the user typed in.
+     *
+     * The credential stays with everything it was checked against: the cluster's identity at the
+     * provider, its CA and its TLS settings as stored. Taking those from the new file instead
+     * would let a file that merely repeats the address and context name move a stored credential
+     * under a CA, a proxy or a "skip verification" of its own choosing.
      */
-    private fun keepSecret(incoming: CloudAuth?, stored: CloudAuth?): CloudAuth? =
-        if (incoming != null && !incoming.hasSecret && stored?.provider == incoming.provider && stored.hasSecret) {
-            incoming.withSecretOf(stored)
-        } else {
-            incoming
-        }
+    private fun keepSignIn(incoming: ClusterProfile, stored: ClusterProfile): ClusterProfile {
+        val had: CloudAuth = stored.cloud?.takeIf { it.hasSecret } ?: return incoming
+        val brings = incoming.cloud
+        if (brings == null || brings.hasSecret || brings.provider != had.provider) return incoming
+        return incoming.copy(
+            cloud = had,
+            caCertPem = stored.caCertPem,
+            insecureSkipTlsVerify = stored.insecureSkipTlsVerify,
+            tlsServerName = stored.tlsServerName,
+            proxyUrl = stored.proxyUrl,
+        )
+    }
 
     private fun identity(profile: ClusterProfile): String =
         "${profile.server.trimEnd('/')}|${profile.contextName ?: profile.name}"
 
-    private suspend fun mutate(transform: (List<ClusterProfile>) -> List<ClusterProfile>) {
-        context.clusterDataStore.edit { prefs ->
-            val current = decode(prefs[profilesKey])
-            val next = transform(current)
-            prefs[profilesKey] = encode(next)
-            if (prefs[activeKey] !in next.map { it.id }) {
-                prefs[activeKey] = next.firstOrNull()?.id.orEmpty()
+    /**
+     * Rewrites the stored list. DataStore runs the block of `edit` in the caller's context, so the
+     * switch to [Dispatchers.IO] is what keeps the decryption and encryption off the main thread.
+     *
+     * [activate] also makes that cluster the active one. Whichever id ends up active must still be
+     * in the list; when it is not, the first cluster takes its place.
+     */
+    private suspend fun mutate(
+        activate: String? = null,
+        transform: (List<ClusterProfile>) -> List<ClusterProfile>,
+    ) {
+        withContext(Dispatchers.IO) {
+            context.clusterDataStore.edit { prefs ->
+                val current = decode(prefs[profilesKey])
+                val next = transform(current)
+                prefs[profilesKey] = encode(next)
+                val wanted = activate ?: prefs[activeKey]
+                val active = next.firstOrNull { it.id == wanted } ?: next.firstOrNull()
+                prefs[activeKey] = active?.id.orEmpty()
             }
         }
     }

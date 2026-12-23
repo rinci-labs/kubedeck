@@ -18,17 +18,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -41,11 +37,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.FlowRow
@@ -62,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import dev.rafa.kubemobile.R
+import dev.rafa.kubemobile.k8s.ApiCatalog
 import dev.rafa.kubemobile.k8s.ApiResource
 import dev.rafa.kubemobile.ui.KubeShapes
 import dev.rafa.kubemobile.ui.Spacing
@@ -75,12 +70,16 @@ import dev.rafa.kubemobile.ui.SessionState
 import dev.rafa.kubemobile.ui.components.BottomBarScreen
 import dev.rafa.kubemobile.ui.components.EmptyState
 import dev.rafa.kubemobile.ui.components.ConnectionGate
+import dev.rafa.kubemobile.ui.components.DetailTopBar
 import dev.rafa.kubemobile.ui.components.IconTile
 import dev.rafa.kubemobile.ui.components.InfoChip
 import dev.rafa.kubemobile.ui.components.ListDivider
 import dev.rafa.kubemobile.ui.components.ListGroup
+import dev.rafa.kubemobile.ui.components.NamespaceChip
+import dev.rafa.kubemobile.ui.components.NamespaceSheet
 import dev.rafa.kubemobile.ui.components.SearchField
 import dev.rafa.kubemobile.ui.components.SecondaryText
+import dev.rafa.kubemobile.ui.namespaceLabel
 import dev.rafa.kubemobile.ui.navigateToTop
 import dev.rafa.kubemobile.ui.routeKey
 
@@ -121,6 +120,81 @@ private data class GroupSection(
     val resources: List<ApiResource>,
 )
 
+/**
+ * The discovery catalog arranged the way Browse shows it. Built once per catalog: grouping and
+ * sorting a cluster's kinds (hundreds, with many CRDs installed) is too much to repeat for every
+ * letter typed into the filter.
+ */
+private class CatalogSections(
+    val catalog: ApiCatalog,
+    val common: List<ApiResource>,
+    val groups: List<GroupSection>,
+    val loose: List<ApiResource>,
+    val core: List<ApiResource>,
+)
+
+private fun sectionsOf(catalog: ApiCatalog): CatalogSections {
+    val byGroup = catalog.resources
+        .filter { !it.isCore }
+        .groupBy { it.group }
+    val groups = catalog.groups
+        .sortedBy { it.name }
+        .mapNotNull { group ->
+            val resources = byGroup[group.name]
+                .orEmpty()
+                .filter { it.version == group.preferredVersion }
+                .sortedBy { it.kind }
+            if (resources.isEmpty()) null else GroupSection(group.name, group.name, resources)
+        }
+    // A grouped kind whose group document was missing still has to be reachable. What is already
+    // in a section is looked up by identity in a set, not by scanning every section per kind.
+    val sectioned = HashSet<Pair<String, String>>()
+    groups.forEach { section -> section.resources.forEach { sectioned += it.group to it.name } }
+    return CatalogSections(
+        catalog = catalog,
+        common = COMMON_PLURALS.mapNotNull { catalog.forResource(it) },
+        groups = groups,
+        loose = catalog.resources
+            .filter { !it.isCore && (it.group to it.name) !in sectioned }
+            .sortedBy { it.kind },
+        core = catalog.resources.filter { it.isCore }.sortedBy { it.kind },
+    )
+}
+
+/** The sections after the search, scope and group filters; what the list actually draws. */
+private class VisibleCatalog(
+    val recent: List<ApiResource>,
+    val common: List<ApiResource>,
+    val groups: List<Pair<GroupSection, List<ApiResource>>>,
+    val loose: List<ApiResource>,
+    val core: List<ApiResource>,
+) {
+    val isEmpty: Boolean
+        get() = recent.isEmpty() && common.isEmpty() && groups.isEmpty() && loose.isEmpty() && core.isEmpty()
+}
+
+private fun CatalogSections.visible(
+    query: String,
+    scope: ScopeFilter,
+    groupFilter: Set<String>,
+    recentKeys: List<String>,
+): VisibleCatalog {
+    fun keep(resource: ApiResource): Boolean {
+        if (!matchesScope(resource, scope)) return false
+        if (groupFilter.isNotEmpty() && resource.group !in groupFilter) return false
+        return matches(resource, query)
+    }
+    return VisibleCatalog(
+        recent = recentKeys.mapNotNull { catalog.forResource(keyPlural(it), keyGroup(it)) }.filter { keep(it) },
+        common = common.filter { keep(it) },
+        groups = groups
+            .map { section -> section to section.resources.filter { keep(it) } }
+            .filter { it.second.isNotEmpty() },
+        loose = loose.filter { keep(it) },
+        core = core.filter { keep(it) },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowseScreen(app: AppViewModel, navController: NavController) {
@@ -146,32 +220,21 @@ fun BrowseScreen(app: AppViewModel, navController: NavController) {
     }
 
     val namespaces by app.namespaces.collectAsStateWithLifecycle()
-    var namespace by remember { mutableStateOf<String?>(null) }
     var namespaceSheet by remember { mutableStateOf(false) }
     val clusterId = session?.profile?.id
-    LaunchedEffect(clusterId) { namespace = app.browseNamespace(clusterId) }
+    // What the user chose here, if anything. Until then Browse names the profile's own namespace,
+    // because that is where a resource list opens when nothing was chosen; saying "All namespaces"
+    // above a list that then opens in `default` was simply wrong.
+    var chosenNamespace by remember(clusterId) { mutableStateOf(app.browseNamespace(clusterId)) }
+    val namespace = chosenNamespace ?: session?.profile?.displayNamespace
 
     BottomBarScreen(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = stringResource(R.string.browse_title),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
-                actions = {
-                    Text(
-                        text = session?.profile?.name.orEmpty(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(end = Spacing.ScreenPadding),
-                    )
-                },
+            // The cluster is what the catalog below belongs to, so it is the bar's second line,
+            // not a label in the slot where a bar's buttons go.
+            DetailTopBar(
+                title = stringResource(R.string.browse_title),
+                subtitle = session?.profile?.name,
             )
         },
     ) { padding ->
@@ -186,52 +249,25 @@ fun BrowseScreen(app: AppViewModel, navController: NavController) {
                 else -> {
                     val query = filter.trim().lowercase()
 
-                    // Resolve the curated and grouped views once, then filter each list in one pass.
-                    val common = COMMON_PLURALS.mapNotNull { catalog.forResource(it) }
-                    val byGroup = catalog.resources
-                        .filter { !it.isCore }
-                        .groupBy { it.group }
-                    val groupSections = catalog.groups
-                        .sortedBy { it.name }
-                        .mapNotNull { group ->
-                            val resources = byGroup[group.name]
-                                .orEmpty()
-                                .filter { it.version == group.preferredVersion }
-                                .sortedBy { it.kind }
-                            if (resources.isEmpty()) null
-                            else GroupSection(group.name, group.name, resources)
-                        }
-                    // A grouped kind whose group document was missing still has to be reachable.
-                    val loose = catalog.resources
-                        .filterNot { it.isCore }
-                        .filterNot { resource -> groupSections.any { it.resources.contains(resource) } }
-                        .sortedBy { it.kind }
-                    val core = catalog.resources.filter { it.isCore }.sortedBy { it.kind }
-
-                    fun keep(resource: ApiResource): Boolean {
-                        if (!matchesScope(resource, scope)) return false
-                        if (groupFilter.isNotEmpty() && resource.group !in groupFilter) return false
-                        return matches(resource, query)
+                    // The arrangement depends on the catalog alone and the filtered lists on the
+                    // filters alone, so typing re-runs only the cheap second step.
+                    val sections = remember(catalog) { sectionsOf(catalog) }
+                    val visible = remember(sections, query, scope, groupFilter, recentKeys) {
+                        sections.visible(query, scope, groupFilter, recentKeys)
                     }
+                    val recent = visible.recent
+                    val visibleCommon = visible.common
+                    val visibleLoose = visible.loose
+                    val visibleCore = visible.core
+                    val visibleGroups = visible.groups
 
-                    val recent = recentKeys.mapNotNull { catalog.forResource(keyPlural(it), keyGroup(it)) }
-                        .filter { keep(it) }
-                    val visibleCommon = common.filter { keep(it) }
-                    val visibleLoose = loose.filter { keep(it) }
-                    val visibleCore = core.filter { keep(it) }
-                    val visibleGroups = groupSections
-                        .map { section -> section to section.resources.filter { keep(it) } }
-                        .filter { it.second.isNotEmpty() }
-
-                    val anyMatch = recent.isNotEmpty() || visibleCommon.isNotEmpty() ||
-                        visibleLoose.isNotEmpty() || visibleCore.isNotEmpty() ||
-                        visibleGroups.isNotEmpty()
+                    val anyMatch = !visible.isEmpty
                     val filtering = query.isNotEmpty() || scope != ScopeFilter.ALL || groupFilter.isNotEmpty()
 
                     Column {
                         BrowseNamespaceRow(
                             namespace = namespace,
-                            namespaces = namespaces,
+                            namespaceCount = namespaces.size,
                             onOpen = { namespaceSheet = true },
                         )
                         SearchField(
@@ -342,17 +378,18 @@ fun BrowseScreen(app: AppViewModel, navController: NavController) {
     }
 
     if (namespaceSheet) {
-        val clusterId = session?.profile?.id
-        BrowseNamespaceSheet(
+        NamespaceSheet(
             namespaces = namespaces,
-            selected = namespace,
-            clusterNamespace = app.activeProfile?.namespace,
-            onSelect = {
-                namespace = it
-                app.rememberBrowseNamespace(clusterId, it)
+            selected = setOfNotNull(namespace?.takeUnless { it == ALL_NAMESPACES }),
+            onSelectionChange = { chosen ->
+                val value = chosen.firstOrNull() ?: ALL_NAMESPACES
+                chosenNamespace = value
+                app.rememberBrowseNamespace(clusterId, value)
                 namespaceSheet = false
             },
             onDismiss = { namespaceSheet = false },
+            defaultNamespace = app.activeProfile?.namespace,
+            description = stringResource(R.string.browse_namespace_body),
         )
     }
 
@@ -371,12 +408,15 @@ fun BrowseScreen(app: AppViewModel, navController: NavController) {
 }
 
 private fun open(app: AppViewModel, navController: NavController, resource: ApiResource) {
-    // The cluster-scoped choice rides along, so the list opens on the namespace Browse is scoped to
-    // without the user having to reselect it.
-    if (resource.namespaced) {
-        app.rememberNamespace(resource.routeKey(), app.session?.profile?.id, app.browseNamespace(app.session?.profile?.id))
+    val clusterId = app.session?.profile?.id
+    // A namespace chosen on Browse rides along, so the list opens on it without the user having to
+    // reselect it. With no choice made here there is nothing to hand over, and the list keeps the
+    // namespace it remembers for this kind instead of having it wiped.
+    val chosen = app.browseNamespace(clusterId)
+    if (resource.namespaced && chosen != null) {
+        app.rememberNamespace(resource.routeKey(), clusterId, chosen)
     }
-    app.rememberOpenedKind(app.session?.profile?.id, resource.routeKey())
+    app.rememberOpenedKind(clusterId, resource.routeKey())
     navController.navigate(Routes.resourceList(resource.routeKey()))
 }
 
@@ -407,7 +447,7 @@ private fun matchesScope(resource: ApiResource, scope: ScopeFilter): Boolean = w
 @Composable
 private fun BrowseNamespaceRow(
     namespace: String?,
-    namespaces: List<String>,
+    namespaceCount: Int,
     onOpen: () -> Unit,
 ) {
     Row(
@@ -416,40 +456,20 @@ private fun BrowseNamespaceRow(
             .padding(
                 start = Spacing.ScreenPadding,
                 end = Spacing.ScreenPadding,
-                top = Spacing.ContentInset,
+                top = Spacing.TopBarToContent,
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AssistChip(
-            shape = KubeShapes.Pill,
+        // Bounded by what the count leaves, so a long namespace ends in an ellipsis.
+        NamespaceChip(
+            label = namespaceLabel(namespace),
             onClick = onOpen,
-            label = {
-                Text(
-                    text = namespace ?: stringResource(R.string.label_all_namespaces),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Filled.FolderOpen,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-            },
-            trailingIcon = {
-                Icon(
-                    imageVector = Icons.Filled.ArrowDropDown,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-            },
+            modifier = Modifier.weight(1f, fill = false),
         )
         Spacer(Modifier.size(Spacing.ItemGap))
         SecondaryText(
-            text = stringResource(R.string.browse_namespace_hint, namespaces.size),
+            text = pluralStringResource(R.plurals.browse_namespace_count, namespaceCount, namespaceCount),
             maxLines = 1,
-            modifier = Modifier.weight(1f),
         )
     }
 }
@@ -557,13 +577,20 @@ private fun GroupCard(
             headlineContent = {
                 Text(
                     text = section.label,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             },
             supportingContent = {
-                SecondaryText(stringResource(R.string.browse_group_kinds, section.resources.size), maxLines = 1)
+                SecondaryText(
+                    text = pluralStringResource(
+                        R.plurals.browse_group_kind_count,
+                        section.resources.size,
+                        section.resources.size,
+                    ),
+                    maxLines = 1,
+                )
             },
             trailingContent = {
                 Icon(
@@ -590,7 +617,7 @@ private fun CatalogRow(resource: ApiResource, onClick: () -> Unit) {
         headlineContent = {
             Text(
                 text = resource.kind,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -614,9 +641,9 @@ private fun CatalogRow(resource: ApiResource, onClick: () -> Unit) {
 @Composable
 private fun DashboardGrid(app: AppViewModel, navController: NavController) {
     val entries = listOf(
-        DashEntry(Routes.gitops(GitOpsTab.HELM), R.string.browse_helm, R.string.browse_helm_body, Icons.Filled.Hub),
-        DashEntry(Routes.gitops(GitOpsTab.FLUX), R.string.flux_title, R.string.browse_gitops_flux_body, Icons.Filled.AccountTree),
-        DashEntry(Routes.gitops(GitOpsTab.ARGO), R.string.argo_title, R.string.browse_gitops_argo_body, Icons.Filled.Apps),
+        gitOpsEntry(GitOpsTab.HELM, R.string.browse_helm, R.string.browse_helm_body, Icons.Filled.Hub),
+        gitOpsEntry(GitOpsTab.FLUX, R.string.flux_title, R.string.browse_gitops_flux_body, Icons.Filled.AccountTree),
+        gitOpsEntry(GitOpsTab.ARGO, R.string.argo_title, R.string.browse_gitops_argo_body, Icons.Filled.Apps),
         DashEntry(Routes.EVENTS, R.string.browse_events, R.string.browse_events_body, Icons.Filled.Event),
         DashEntry(Routes.SETTINGS, R.string.browse_settings, R.string.browse_settings_body, Icons.Filled.Settings),
     )
@@ -644,7 +671,7 @@ private fun DashboardGrid(app: AppViewModel, navController: NavController) {
                     // Card's own onClick clips the ripple to the rounded corners; equal height per
                     // row keeps a one-line body from leaving a ragged pair.
                     Card(
-                        onClick = { navController.navigateToTop(entry.route) },
+                        onClick = { navController.navigateToTop(entry.route, restore = entry.restore) },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
@@ -681,78 +708,20 @@ private data class DashEntry(
     val titleRes: Int,
     val bodyRes: Int,
     val icon: ImageVector,
+    /** Whether the destination tab comes back as it was left; see [navigateToTop]. */
+    val restore: Boolean = true,
 )
+
+/**
+ * A tile for one GitOps dashboard. It never restores the tab's saved state: that state remembers
+ * whichever dashboard was open last, and the tile has to open the one it names.
+ */
+private fun gitOpsEntry(tab: GitOpsTab, titleRes: Int, bodyRes: Int, icon: ImageVector): DashEntry =
+    DashEntry(Routes.gitops(tab), titleRes, bodyRes, icon, restore = false)
 
 /* -------------------------------------------------------------------------------------------- */
 /* Sheets                                                                                        */
 /* -------------------------------------------------------------------------------------------- */
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun BrowseNamespaceSheet(
-    namespaces: List<String>,
-    selected: String?,
-    clusterNamespace: String?,
-    onSelect: (String?) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var query by remember { mutableStateOf("") }
-    val visible = remember(query, namespaces) {
-        if (query.isBlank()) namespaces else namespaces.filter { it.contains(query, true) }
-    }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(bottom = Spacing.SheetPadding),
-        ) {
-            Text(
-                text = stringResource(R.string.label_namespace),
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(
-                    horizontal = Spacing.SheetPadding,
-                    vertical = Spacing.ItemGap,
-                ),
-            )
-            SecondaryText(
-                stringResource(R.string.browse_namespace_body),
-                modifier = Modifier.padding(horizontal = Spacing.SheetPadding),
-            )
-            if (namespaces.size > 6) {
-                SearchField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.padding(
-                        horizontal = Spacing.SheetPadding,
-                        vertical = Spacing.ItemGap,
-                    ),
-                )
-            }
-            LazyColumn(Modifier.weight(1f, fill = false)) {
-                item(key = "__all__") {
-                    SheetOption(
-                        label = stringResource(R.string.label_all_namespaces),
-                        supporting = null,
-                        selected = selected == null || selected == ALL_NAMESPACES,
-                        onClick = { onSelect(ALL_NAMESPACES) },
-                    )
-                }
-                items(visible, key = { it }) { ns ->
-                    SheetOption(
-                        label = ns,
-                        supporting = if (ns == clusterNamespace) {
-                            stringResource(R.string.clusters_namespace_title)
-                        } else {
-                            null
-                        },
-                        selected = selected == ns,
-                        onClick = { onSelect(ns) },
-                    )
-                }
-            }
-        }
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -816,30 +785,4 @@ private fun GroupFilterSheet(
             }
         }
     }
-}
-
-@Composable
-private fun SheetOption(
-    label: String,
-    supporting: String?,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    ListItem(
-        headlineContent = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        supportingContent = supporting?.let { text -> { SecondaryText(text, maxLines = 1) } },
-        leadingContent = if (selected) {
-            {
-                Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
-        } else {
-            null
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick),
-    )
 }
