@@ -110,4 +110,4 @@ export const securityPoints = [
   },
 ]
 
-export const limitations = "Kubeconfig exec plugins and interactive OIDC login or refresh are not supported. Cleartext HTTP API servers are blocked, so use HTTPS."
+export const limitations = "Managed clusters on DigitalOcean, EKS, GKE and AKS sign in with a credential you enter; other kubeconfig exec plugins and interactive OIDC login or refresh are not supported. Cleartext HTTP API servers are blocked, so use HTTPS."
