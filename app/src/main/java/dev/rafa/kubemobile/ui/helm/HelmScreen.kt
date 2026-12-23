@@ -3,6 +3,7 @@ package dev.rafa.kubemobile.ui.helm
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -18,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -49,7 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import dev.rafa.kubemobile.R
-import dev.rafa.kubemobile.ops.HelmRelease
+import dev.rafa.kubemobile.ops.HelmReleaseSummary
 import dev.rafa.kubemobile.ops.ResourceHealth
 import dev.rafa.kubemobile.ui.Spacing
 import dev.rafa.kubemobile.ui.cardGutter
@@ -64,6 +66,7 @@ import dev.rafa.kubemobile.ui.components.ConnectionGate
 import dev.rafa.kubemobile.ui.components.ErrorState
 import dev.rafa.kubemobile.ui.components.HealthChip
 import dev.rafa.kubemobile.ui.components.IconTile
+import dev.rafa.kubemobile.ui.components.InlineBanner
 import dev.rafa.kubemobile.ui.components.LoadingState
 import dev.rafa.kubemobile.ui.components.RowCard
 import dev.rafa.kubemobile.ui.components.SearchField
@@ -71,6 +74,12 @@ import dev.rafa.kubemobile.ui.components.SecondaryText
 import dev.rafa.kubemobile.ui.components.ToneDot
 import dev.rafa.kubemobile.ui.navigateToTop
 import dev.rafa.kubemobile.ui.screenViewModel
+
+/**
+ * Set on the GitOps back stack entry by the release screen after an uninstall, so the list it
+ * returns to is read again instead of still offering the release that was just removed.
+ */
+internal const val HELM_LIST_STALE = "helm.listStale"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,19 +98,31 @@ fun HelmScreen(
     var scopeSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(sessionState) {
-        if (sessionState is SessionState.Ready) vm.start()
+        if (sessionState is SessionState.Ready) {
+            vm.start()
+            val entryState = navController.currentBackStackEntry?.savedStateHandle
+            if (entryState?.remove<Boolean>(HELM_LIST_STALE) == true) vm.refresh()
+        }
     }
 
     BottomBarScreen(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.helm_title)) },
+                // The three dashboards share one destination, so they share its title; the tab
+                // strip below already says which one is open.
+                title = { Text(stringResource(R.string.label_gitops)) },
                 scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
                 actions = {
                     IconButton(onClick = { scopeSheet = true }) {
                         Icon(
                             imageVector = Icons.Filled.FolderOpen,
                             contentDescription = stringResource(R.string.label_namespace),
+                        )
+                    }
+                    IconButton(onClick = vm::refresh) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = stringResource(R.string.action_refresh),
                         )
                     }
                 },
@@ -139,33 +160,57 @@ fun HelmScreen(
                         selected = scope,
                         onOpen = { scopeSheet = true },
                     )
+                    state.error?.let { error ->
+                        // The rows below are from the last load that worked; say that this one
+                        // did not, instead of leaving old data to pass for current.
+                        InlineBanner(
+                            title = stringResource(error.titleRes),
+                            message = error.message,
+                            modifier = Modifier.cardGutter(),
+                            actionLabel = stringResource(R.string.action_retry),
+                            onAction = vm::refresh,
+                        )
+                    }
                     val releases = vm.visible()
-                    if (releases.isEmpty() && search.isNotBlank()) {
-                        // A filter that matches nothing is not an empty cluster: say so, and offer
-                        // the one action that gets the list back.
-                        EmptyState(
-                            title = stringResource(R.string.helm_empty_title),
-                            body = stringResource(R.string.list_no_matches_body, search),
-                            actionLabel = stringResource(R.string.action_clear),
-                            onAction = { vm.setSearch("") },
-                        )
-                    } else if (releases.isEmpty()) {
-                        EmptyState(
-                            title = stringResource(R.string.helm_empty_title),
-                            body = stringResource(R.string.helm_empty_body),
-                        )
-                    } else {
+                    // The empty states sit inside the pull-to-refresh list as well, so an empty
+                    // scope can be read again with the same gesture as a full one.
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        val viewportHeight = maxHeight
                         PullToRefreshBox(
                             isRefreshing = state.refreshing,
                             onRefresh = vm::refresh,
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(
                                     top = Spacing.RowVertical,
                                     bottom = ListBottomPadding,
                                 ),
                             ) {
+                                if (releases.isEmpty() && search.isNotBlank()) {
+                                    // A filter that matches nothing is not an empty cluster: say
+                                    // so, and offer the one action that gets the list back.
+                                    item(key = "no-matches") {
+                                        EmptyState(
+                                            title = stringResource(R.string.state_no_matches),
+                                            body = stringResource(R.string.helm_no_matches_body, search),
+                                            modifier = Modifier.heightIn(min = viewportHeight),
+                                            actionLabel = stringResource(R.string.action_clear),
+                                            onAction = { vm.setSearch("") },
+                                        )
+                                    }
+                                } else if (releases.isEmpty()) {
+                                    item(key = "empty") {
+                                        EmptyState(
+                                            title = stringResource(R.string.helm_empty_title),
+                                            body = stringResource(R.string.helm_empty_body),
+                                            modifier = Modifier.heightIn(min = viewportHeight),
+                                            actionLabel = stringResource(R.string.action_refresh),
+                                            onAction = vm::refresh,
+                                        )
+                                    }
+                                }
                                 items(releases, key = { "${it.namespace}/${it.name}" }) { release ->
                                     ReleaseRow(release) {
                                         navController.navigate(Routes.helmRelease(release.namespace, release.name))
@@ -204,7 +249,7 @@ private fun ScopeStrip(selected: List<String>, onOpen: () -> Unit) {
             shape = KubeShapes.Pill,
             selected = selected.isEmpty(),
             onClick = onOpen,
-            label = { Text(stringResource(R.string.helm_all_namespaces)) },
+            label = { Text(stringResource(R.string.label_all_namespaces)) },
         )
         selected.take(4).forEach { ns ->
             FilterChip(shape = KubeShapes.Pill, selected = true, onClick = onOpen, label = { Text(ns, maxLines = 1) })
@@ -216,7 +261,7 @@ private fun ScopeStrip(selected: List<String>, onOpen: () -> Unit) {
 }
 
 @Composable
-private fun ReleaseRow(release: HelmRelease, onClick: () -> Unit) {
+private fun ReleaseRow(release: HelmReleaseSummary, onClick: () -> Unit) {
     val health = remember(release.id, release.revision, release.status) {
         val tone = when (release.status.lowercase()) {
             "deployed" -> ResourceHealth.Tone.OK
@@ -292,7 +337,7 @@ private fun ScopeSheet(
             )
             Spacer(Modifier.size(Spacing.ItemGap))
             ListItem(
-                headlineContent = { Text(stringResource(R.string.helm_all_namespaces)) },
+                headlineContent = { Text(stringResource(R.string.label_all_namespaces)) },
                 leadingContent = {
                     ToneDot(if (selected.isEmpty()) ResourceHealth.Tone.OK else ResourceHealth.Tone.NEUTRAL)
                 },

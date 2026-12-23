@@ -154,7 +154,8 @@ class DigitalOceanTest {
         assertEquals(1_573_300_228_889L, token.expiresAtMs)   // 2019-11-09T11:50:28.889Z
         val request = server.takeRequest()
         assertEquals("GET", request.method)
-        assertEquals("/v2/kubernetes/clusters/$clusterId/credentials", request.path)
+        // An hour is asked for; left out, the provider would hand out a week-long token every time.
+        assertEquals("/v2/kubernetes/clusters/$clusterId/credentials?expiry_seconds=3600", request.path)
     }
 
     @Test
@@ -185,7 +186,7 @@ class DigitalOceanTest {
         val resolved = DigitalOceanBackend.resolve(listed, http)
 
         assertEquals(listed.copy(server = "https://$clusterId.k8s.ondigitalocean.com", caPem = caPem), resolved)
-        assertEquals("/v2/kubernetes/clusters/$clusterId/credentials", server.takeRequest().path)
+        assertEquals("/v2/kubernetes/clusters/$clusterId/credentials?expiry_seconds=3600", server.takeRequest().path)
     }
 
     @Test

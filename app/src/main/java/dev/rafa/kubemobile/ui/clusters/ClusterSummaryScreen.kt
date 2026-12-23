@@ -60,6 +60,7 @@ import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.GitOpsTab
 import dev.rafa.kubemobile.ui.Routes
 import dev.rafa.kubemobile.ui.SessionState
+import dev.rafa.kubemobile.ui.components.ConnectionGate
 import dev.rafa.kubemobile.ui.components.BottomBarScreen
 import dev.rafa.kubemobile.ui.components.ErrorState
 import dev.rafa.kubemobile.ui.components.HealthChip
@@ -92,17 +93,18 @@ fun ClusterSummaryScreen(
     val vm = screenViewModel(app) { a, _ -> ClusterSummaryViewModel(a) }
     val state by vm.state.collectAsStateWithLifecycle()
     val sessionState by app.sessionState.collectAsStateWithLifecycle()
-    val profile = app.profileById(profileId)
+    // Collected, not read once: after the process was killed the stored clusters arrive a moment
+    // after this screen is restored, and the reconnect below has to wait for them.
+    val profiles by app.profiles.collectAsStateWithLifecycle()
+    val profile = profiles.firstOrNull { it.id == profileId }
+    val connected = (sessionState as? SessionState.Ready)?.session?.profile?.id == profileId
 
-    LaunchedEffect(profileId, sessionState) {
-        if (app.session != null && app.session?.profile?.id == profileId) vm.start()
-    }
-
-    if (app.session == null || app.session?.profile?.id != profileId) {
-        // A direct deep link (process death, back-stack restore) must not show a stale cluster's
-        // numbers: reconnect, then the LaunchedEffect above starts the load.
-        LaunchedEffect(profileId) {
-            profile?.let { app.connectInBackground(it) }
+    LaunchedEffect(profile?.id, connected) {
+        when {
+            connected -> vm.start()
+            // A restored screen must not show another cluster's numbers: reconnect first. Keyed
+            // on the profile only, so a failed attempt waits for Retry instead of looping.
+            sessionState !is SessionState.Connecting -> profile?.let { app.connectInBackground(it) }
         }
     }
 
@@ -138,6 +140,14 @@ fun ClusterSummaryScreen(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when {
+                // Without a session there is nothing to load, and a spinner would never end:
+                // say whether it is connecting or why it could not, with a way to try again.
+                !connected && state.nodesTotal == null -> ConnectionGate(
+                    state = sessionState,
+                    onRetry = { app.connectInBackground(it) },
+                    onGoToClusters = { navController.popBackStack() },
+                )
+
                 state.loading && state.nodesTotal == null -> LoadingState(
                     label = stringResource(R.string.state_loading),
                 )
@@ -173,9 +183,11 @@ fun ClusterSummaryScreen(
                             QuickLinks(
                                 onBrowse = { navController.navigateToTop(Routes.CATALOG) },
                                 onEvents = { navController.navigateToTop(Routes.EVENTS) },
-                                onHelm = { navController.navigateToTop(Routes.gitops(GitOpsTab.HELM)) },
-                                onFlux = { navController.navigateToTop(Routes.gitops(GitOpsTab.FLUX)) },
-                                onArgo = { navController.navigateToTop(Routes.gitops(GitOpsTab.ARGO)) },
+                                // Not restored: a saved GitOps entry would come back on whichever
+                                // tab it was left on, whatever tile was tapped.
+                                onHelm = { navController.navigateToTop(Routes.gitops(GitOpsTab.HELM), restore = false) },
+                                onFlux = { navController.navigateToTop(Routes.gitops(GitOpsTab.FLUX), restore = false) },
+                                onArgo = { navController.navigateToTop(Routes.gitops(GitOpsTab.ARGO), restore = false) },
                             )
                         }
                     }
@@ -457,14 +469,18 @@ private fun AttentionCard(state: ClusterSummaryState, onOpenEvents: () -> Unit) 
                         count = state.unavailableDeployments,
                         label = stringResource(R.string.summary_unavailable_deployments),
                     )
-                    AttentionRow(
-                        count = state.failingKustomizations,
-                        label = stringResource(R.string.summary_failing_kustomizations),
-                    )
-                    AttentionRow(
-                        count = state.failingHelmReleases,
-                        label = stringResource(R.string.summary_failing_helmreleases),
-                    )
+                    if (state.hasKustomizations) {
+                        AttentionRow(
+                            count = state.failingKustomizations,
+                            label = stringResource(R.string.summary_failing_kustomizations),
+                        )
+                    }
+                    if (state.hasHelmReleases) {
+                        AttentionRow(
+                            count = state.failingHelmReleases,
+                            label = stringResource(R.string.summary_failing_helmreleases),
+                        )
+                    }
                 }
             }
             if (state.warningEvents.isNotEmpty()) {

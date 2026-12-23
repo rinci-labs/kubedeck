@@ -21,7 +21,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -67,6 +68,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -77,6 +79,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import dev.rafa.kubemobile.R
@@ -123,28 +126,49 @@ fun LogsScreen(
             state.lines
         } else {
             state.lines.filter { line ->
-                (query.isEmpty() || line.contains(query, ignoreCase = true)) &&
-                    (state.minSeverity == 0 || logSeverity(line) >= state.minSeverity)
+                (query.isEmpty() || line.text.contains(query, ignoreCase = true)) &&
+                    line.severity >= state.minSeverity
             }
         }
     }
 
     LaunchedEffect(namespace, pod, workloadKind) { vm.start(namespace, pod, workloadKind, initialContainer) }
 
+    // A stream nobody is looking at is closed by the view model, and reopened on the way back.
+    LifecycleStartEffect(vm) {
+        vm.onScreenShown()
+        onStopOrDispose { vm.onScreenHidden() }
+    }
+
     // Auto-scroll pauses only when the reader deliberately scrolls up, and resumes the moment
-    // they come back to the bottom. An empty or short list always counts as "at the bottom".
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            if (info.totalItemsCount <= 2) return@derivedStateOf true
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            last >= info.totalItemsCount - 2
+    // they come back to the bottom. "Deliberately" is the point: a batch of new lines also leaves
+    // the list short of its end until the scroll below catches up, and taking that for the reader
+    // scrolling away would switch auto-scroll off by itself. So being away from the end pauses
+    // it only while the list is being scrolled by something other than that catch-up scroll.
+    var autoScrolling by remember { mutableStateOf(false) }
+    val readerScrolling by remember { derivedStateOf { listState.isScrollInProgress && !autoScrolling } }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isNearEnd() to readerScrolling }.collect { (nearEnd, scrolling) ->
+            when (nearEnd) {
+                true -> vm.setFollowed(true)
+                false -> if (scrolling) vm.setFollowed(false)
+                // Nothing laid out yet says nothing about where the reader is.
+                null -> Unit
+            }
         }
     }
-    LaunchedEffect(atBottom) { vm.setFollowed(atBottom) }
-    LaunchedEffect(visibleLines.size, state.followed) {
-        if (state.followed && visibleLines.isNotEmpty()) {
-            listState.scrollToItem(visibleLines.lastIndex)
+    // Keyed on the newest line, not on the line count: once the transcript is full the count
+    // stops changing while lines keep arriving. Also run when the reader lets go near the end,
+    // to bring in the lines that arrived meanwhile.
+    val newestLine = visibleLines.lastOrNull()?.id
+    LaunchedEffect(newestLine, state.followed, readerScrolling) {
+        if (state.followed && !readerScrolling && visibleLines.isNotEmpty()) {
+            autoScrolling = true
+            try {
+                listState.scrollToItem(visibleLines.lastIndex)
+            } finally {
+                autoScrolling = false
+            }
         }
     }
 
@@ -227,10 +251,8 @@ fun LogsScreen(
             if (!state.followed) {
                 // A solid, raised pill: a transparent chip disappears into the log text under it.
                 androidx.compose.material3.ExtendedFloatingActionButton(
-                    onClick = {
-                        vm.setFollowed(true)
-                        scope.launch { listState.scrollToItem(visibleLines.lastIndex.coerceAtLeast(0)) }
-                    },
+                    // Following again is what scrolls to the newest line; see the effect above.
+                    onClick = { vm.setFollowed(true) },
                     shape = KubeShapes.Pill,
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -299,8 +321,10 @@ fun LogsScreen(
                                 vertical = Spacing.ItemGap,
                             ),
                         ) {
-                            itemsIndexed(visibleLines) { _, line ->
-                                LogLine(
+                            // Keyed, so a row that only moved up when an old line was dropped is
+                            // neither recomposed nor parsed again.
+                            items(visibleLines, key = { it.id }) { line ->
+                                LogRow(
                                     line = line,
                                     tagged = state.tagged,
                                     wrap = state.wrap,
@@ -424,12 +448,23 @@ private fun PodSelectorRow(state: LogsUiState, vm: LogsViewModel) {
     }
 }
 
+/**
+ * Whether the list shows its last lines, or null while nothing is laid out. An empty or short list
+ * always counts as being at the end.
+ */
+private fun LazyListState.isNearEnd(): Boolean? {
+    val info = layoutInfo
+    if (info.totalItemsCount == 0) return null
+    if (info.totalItemsCount <= 2) return true
+    val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+    return last >= info.totalItemsCount - 2
+}
+
 /** One parsed log row: an optional pod tag, an optional timestamp and the message itself. */
 private data class ParsedLogLine(
     val pod: String?,
     val time: String?,
     val message: String,
-    val severity: Int,
 )
 
 private val LOG_TIMESTAMP = Regex("""^(\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2}))\s?""")
@@ -457,7 +492,7 @@ private fun parseLogLine(line: String, tagged: Boolean): ParsedLogLine {
         time = if (millis.isEmpty()) match.groupValues[2] else "${match.groupValues[2]}.$millis"
         rest = rest.substring(match.range.last + 1)
     }
-    return ParsedLogLine(pod = pod, time = time, message = rest, severity = logSeverity(rest))
+    return ParsedLogLine(pod = pod, time = time, message = rest)
 }
 
 /**
@@ -494,20 +529,20 @@ private val LogTextStyle = TextStyle(
  * of the message; with wrapping on, continuation lines hang under the message, not under the tag.
  */
 @Composable
-private fun LogLine(
-    line: String,
+private fun LogRow(
+    line: LogLine,
     tagged: Boolean,
     wrap: Boolean,
     minWidth: androidx.compose.ui.unit.Dp,
     highlight: String = "",
 ) {
-    val parsed = remember(line, tagged) { parseLogLine(line, tagged) }
-    val accent = when (parsed.severity) {
+    val parsed = remember(line.id, tagged) { parseLogLine(line.text, tagged) }
+    val accent = when (line.severity) {
         2 -> MaterialTheme.colorScheme.error
         1 -> dev.rafa.kubemobile.ui.toneColors(dev.rafa.kubemobile.ops.ResourceHealth.Tone.WARN).content
         else -> Color.Transparent
     }
-    val messageColor = when (parsed.severity) {
+    val messageColor = when (line.severity) {
         2 -> MaterialTheme.colorScheme.onErrorContainer
         else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
     }
@@ -519,7 +554,7 @@ private fun LogLine(
     Row(
         modifier = Modifier
             .widthIn(min = minWidth)
-            .background(if (parsed.severity == 0) Color.Transparent else accent.copy(alpha = 0.07f))
+            .background(if (line.severity == 0) Color.Transparent else accent.copy(alpha = 0.07f))
             .height(IntrinsicSize.Min),
     ) {
         Box(

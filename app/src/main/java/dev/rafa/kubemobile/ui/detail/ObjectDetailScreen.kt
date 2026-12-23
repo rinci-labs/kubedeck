@@ -8,16 +8,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountTree
@@ -40,6 +42,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +56,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,9 +66,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -83,7 +90,10 @@ import dev.rafa.kubemobile.ui.ListBottomPadding
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.NO_NAMESPACE
 import dev.rafa.kubemobile.ui.Routes
+import dev.rafa.kubemobile.ui.SessionState
+import dev.rafa.kubemobile.ui.components.ConfirmActionDialog
 import dev.rafa.kubemobile.ui.components.ConfirmDeleteDialog
+import dev.rafa.kubemobile.ui.components.ConnectionGate
 import dev.rafa.kubemobile.ui.components.EmptyState
 import dev.rafa.kubemobile.ui.components.ErrorState
 import dev.rafa.kubemobile.ui.components.HealthChip
@@ -97,6 +107,7 @@ import dev.rafa.kubemobile.ui.components.MenuAction
 import dev.rafa.kubemobile.ui.components.MonoText
 import dev.rafa.kubemobile.ui.components.OverflowMenu
 import dev.rafa.kubemobile.ui.components.RowCard
+import dev.rafa.kubemobile.ui.components.ScaleDialog
 import dev.rafa.kubemobile.ui.components.TabStrip
 import dev.rafa.kubemobile.ui.components.SecondaryText
 import dev.rafa.kubemobile.ui.components.SectionCard
@@ -107,6 +118,7 @@ import dev.rafa.kubemobile.ui.fullTimestamp
 import dev.rafa.kubemobile.ui.formatCpu
 import dev.rafa.kubemobile.ui.humanAge
 import dev.rafa.kubemobile.ui.humanBytes
+import dev.rafa.kubemobile.ui.navigateToTop
 import dev.rafa.kubemobile.ui.parseResourceKey
 import dev.rafa.kubemobile.ui.routeKey
 import dev.rafa.kubemobile.ui.screenViewModel
@@ -114,6 +126,20 @@ import dev.rafa.kubemobile.ui.screenViewModel
 private val SCALABLE = setOf("Deployment", "StatefulSet", "ReplicaSet", "ReplicationController")
 private val RESTARTABLE = setOf("Deployment", "StatefulSet", "DaemonSet")
 private val TYPED_CONFIRM = setOf("Secret", "PersistentVolumeClaim", "PersistentVolume", "Namespace")
+
+/** How many lines of a label or annotation value show before the row is tapped. */
+private const val COLLAPSED_VALUE_LINES = 3
+
+private val YAML_FONT_SIZE = 11.sp
+
+/** Measured once to learn the width of one monospace column of the YAML pane. */
+private const val YAML_COLUMN_SAMPLE = "0000000000"
+
+/**
+ * Lines up to this long give the YAML pane one fixed width, so it does not change as lines scroll
+ * in and out. A longer line, such as an embedded certificate, widens the pane only while visible.
+ */
+private const val YAML_STABLE_COLUMNS = 1_000
 
 /** SectionCard is full-width by design; detail cards sit one screen gutter in with an 8 dp rhythm. */
 
@@ -143,6 +169,8 @@ fun ObjectDetailScreen(
     val yaml by vm.yaml.collectAsStateWithLifecycle()
     val yamlEditing by vm.yamlEditing.collectAsStateWithLifecycle()
     val yamlDirty by vm.yamlDirty.collectAsStateWithLifecycle()
+    val yamlLoading by vm.yamlLoading.collectAsStateWithLifecycle()
+    val sessionState by app.sessionState.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
     val events by vm.events.collectAsStateWithLifecycle()
@@ -160,12 +188,14 @@ fun ObjectDetailScreen(
     val jobsLoading by vm.jobsLoading.collectAsStateWithLifecycle()
     val jobsError by vm.jobsError.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
-    val context = LocalContext.current
+    val resources = LocalResources.current
 
     var confirmDelete by remember { mutableStateOf(false) }
     var scaleOpen by remember { mutableStateOf(false) }
+    var restartOpen by remember { mutableStateOf(false) }
     var undoOpen by remember { mutableStateOf(false) }
     var syncOpen by remember { mutableStateOf(false) }
+    var terminateOpen by remember { mutableStateOf(false) }
     var applyPlan by remember { mutableStateOf<kotlinx.serialization.json.JsonObject?>(null) }
     var applyError by remember { mutableStateOf<String?>(null) }
     var drainOpen by remember { mutableStateOf(false) }
@@ -173,17 +203,22 @@ fun ObjectDetailScreen(
     val usageError by vm.usageError.collectAsStateWithLifecycle()
 
     val objectNamespace = namespace.takeUnless { it == NO_NAMESPACE }
+    // Null until a session is ready. Android can restore this screen with no connection at all.
+    val clusterId = (sessionState as? SessionState.Ready)?.session?.profile?.id
     val resource = vm.resource
 
     // Keyed by the object's own route so each object keeps its own selection, and remembered
     // across configuration changes and process death: a rebuild resumes the tab that was open.
     var tab by rememberSaveable(ref.key, namespace, name) { mutableStateOf(DetailTab.SUMMARY) }
 
-    LaunchedEffect(ref.key, name, namespace) {
+    // Keyed on the cluster too: the object is loaded once a session is ready, and loaded again
+    // when the session that comes back belongs to another cluster.
+    LaunchedEffect(ref.key, name, namespace, clusterId) {
         vm.start(ref, objectNamespace, name)
     }
-    LaunchedEffect(tab, vm.kind) {
-        if (tab == DetailTab.EVENTS) vm.loadEvents()
+    // A restored screen can open on any tab before the session or the object exists; some tabs
+    // need both, so the tab is asked again when either arrives.
+    LaunchedEffect(tab, vm.kind, clusterId, body != null) {
         vm.loadTab(tab)
     }
 
@@ -224,7 +259,7 @@ fun ObjectDetailScreen(
                             strokeWidth = 2.dp,
                         )
                     }
-                    IconButton(onClick = { vm.load() }) {
+                    IconButton(onClick = { vm.load(reloadTab = tab) }) {
                         Icon(
                             imageVector = Icons.Filled.Refresh,
                             contentDescription = stringResource(R.string.action_refresh),
@@ -253,10 +288,36 @@ fun ObjectDetailScreen(
                         },
                         onDelete = { confirmDelete = true },
                         onScale = { scaleOpen = true },
-                        onUndo = { undoOpen = true },
+                        onRestart = { restartOpen = true },
+                        onUndo = {
+                            undoOpen = true
+                            // Revisions move with every rollout, so the picker never reuses a list.
+                            vm.loadReplicaSets(force = true)
+                        },
                         onSync = { syncOpen = true },
-                        onCordon = { vm.setNodeSchedulable(false) { } },
-                        onUncordon = { vm.setNodeSchedulable(true) { } },
+                        onTerminate = { terminateOpen = true },
+                        onCordon = {
+                            vm.setNodeSchedulable(false) {
+                                app.notify(
+                                    resources.getString(
+                                        R.string.cordon_done,
+                                        name,
+                                        resources.getString(R.string.string_unschedulable),
+                                    ),
+                                )
+                            }
+                        },
+                        onUncordon = {
+                            vm.setNodeSchedulable(true) {
+                                app.notify(
+                                    resources.getString(
+                                        R.string.cordon_done,
+                                        name,
+                                        resources.getString(R.string.string_schedulable),
+                                    ),
+                                )
+                            }
+                        },
                         onDrain = { drainOpen = true },
                     )
                     OverflowMenu(actions = actions)
@@ -264,8 +325,18 @@ fun ObjectDetailScreen(
             )
         },
     ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize()) {
+        // Scaffold hands its insets over as padding without consuming them. Consuming them here
+        // keeps imePadding() further down from adding the navigation bar a second time.
+        Box(Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize()) {
             when {
+                // Without a session nothing here can load or act, so the way back to one comes
+                // before every other state.
+                clusterId == null -> ConnectionGate(
+                    state = sessionState,
+                    onRetry = { app.connectInBackground(it) },
+                    onGoToClusters = { navController.navigateToTop(Routes.CLUSTERS) },
+                )
+
                 loading && body == null -> LoadingState(label = stringResource(R.string.state_loading))
 
                 error != null && body == null -> {
@@ -307,32 +378,40 @@ fun ObjectDetailScreen(
                                 usageError = usageError,
                             )
 
-                            DetailTab.YAML -> YamlTab(
-                                yaml = yaml,
-                                editing = yamlEditing,
-                                dirty = yamlDirty,
-                                onEdit = { vm.setEditing(true) },
-                                onChange = vm::editYaml,
-                                onCancel = { vm.discardYamlChanges() },
-                                onRefresh = { vm.refreshYaml() },
-                                onApply = {
-                                    vm.planApply()
-                                        .onSuccess { applyPlan = it }
-                                        .onFailure { failure ->
-                                            applyError = if (failure is ApplyMismatch) {
-                                                context.getString(
-                                                    R.string.detail_apply_mismatch,
-                                                    failure.actualKind,
-                                                    failure.actualName,
-                                                    failure.expectedKind,
-                                                    failure.expectedName,
-                                                )
-                                            } else {
-                                                failure.message ?: "YAML error"
-                                            }
+                            DetailTab.YAML -> {
+                                // The YAML is produced only while this tab is open, and again
+                                // whenever the object under it changes.
+                                LaunchedEffect(document) { vm.ensureYaml() }
+                                YamlTab(
+                                    yaml = yaml,
+                                    loading = yamlLoading,
+                                    editing = yamlEditing,
+                                    dirty = yamlDirty,
+                                    onEdit = { vm.setEditing(true) },
+                                    onChange = vm::editYaml,
+                                    onCancel = { vm.discardYamlChanges() },
+                                    onRefresh = { vm.refreshYaml() },
+                                    onApply = {
+                                        vm.planApply { plan ->
+                                            plan
+                                                .onSuccess { applyPlan = it }
+                                                .onFailure { failure ->
+                                                    applyError = if (failure is ApplyMismatch) {
+                                                        resources.getString(
+                                                            R.string.detail_apply_mismatch,
+                                                            failure.actualKind,
+                                                            failure.actualName,
+                                                            failure.expectedKind,
+                                                            failure.expectedName,
+                                                        )
+                                                    } else {
+                                                        failure.message ?: "YAML error"
+                                                    }
+                                                }
                                         }
-                                },
-                            )
+                                    },
+                                )
+                            }
 
                             DetailTab.EVENTS -> EventsTab(
                                 events = events?.items.orEmpty(),
@@ -425,7 +504,10 @@ fun ObjectDetailScreen(
             body = stringResource(R.string.list_delete_body),
             onConfirm = {
                 confirmDelete = false
-                vm.delete { navController.popBackStack() }
+                vm.delete {
+                    app.notify(resources.getString(R.string.list_deleted, name))
+                    navController.popBackStack()
+                }
             },
             onDismiss = { confirmDelete = false },
         )
@@ -449,9 +531,38 @@ fun ObjectDetailScreen(
         )
     }
 
+    if (restartOpen) {
+        ConfirmActionDialog(
+            title = stringResource(R.string.action_restart_rollout),
+            body = stringResource(R.string.list_restart_body, name),
+            confirmLabel = stringResource(R.string.action_restart_rollout),
+            onConfirm = {
+                restartOpen = false
+                vm.rolloutRestart()
+            },
+            onDismiss = { restartOpen = false },
+        )
+    }
+
+    if (terminateOpen) {
+        ConfirmActionDialog(
+            title = stringResource(R.string.detail_terminate_title),
+            body = stringResource(R.string.detail_terminate_body, name),
+            confirmLabel = stringResource(R.string.action_terminate),
+            onConfirm = {
+                terminateOpen = false
+                vm.argoTerminate()
+            },
+            onDismiss = { terminateOpen = false },
+            destructive = true,
+        )
+    }
+
     if (undoOpen) {
         RevisionPickerDialog(
             revisions = revisions,
+            loading = replicaSetsLoading,
+            error = replicaSetsError,
             onDismiss = { undoOpen = false },
             onPick = { revision ->
                 undoOpen = false
@@ -558,8 +669,10 @@ private fun detailActions(
     onOpenForward: () -> Unit,
     onDelete: () -> Unit,
     onScale: () -> Unit,
+    onRestart: () -> Unit,
     onUndo: () -> Unit,
     onSync: () -> Unit,
+    onTerminate: () -> Unit,
     onCordon: () -> Unit,
     onUncordon: () -> Unit,
     onDrain: () -> Unit,
@@ -594,7 +707,7 @@ private fun detailActions(
             add(MenuAction(scaleLabel, onScale))
         }
         if (kind in RESTARTABLE && resource?.supports("patch") == true) {
-            add(MenuAction(restartLabel, vm::rolloutRestart))
+            add(MenuAction(restartLabel, onRestart))
         }
         if (kind == "Deployment") {
             add(MenuAction(undoLabel, onUndo))
@@ -611,7 +724,7 @@ private fun detailActions(
             add(MenuAction(refreshLabel, { vm.argoRefresh(hard = false) }))
             add(MenuAction(hardRefreshLabel, { vm.argoRefresh(hard = true) }))
             add(MenuAction(syncLabel, onSync))
-            add(MenuAction(terminateLabel, vm::argoTerminate))
+            add(MenuAction(terminateLabel, onTerminate, destructive = true))
         }
         if (supportsNodeActions() && (resource?.supports("patch") == true || resource?.supports("update") == true)) {
             // Cordon/Uncordon reads the live spec so the label states what the tap will do.
@@ -837,8 +950,8 @@ private fun SummaryTab(
                     title = stringResource(R.string.label_labels),
                     modifier = Modifier.cardGutter().padding(top = Spacing.ItemGap),
                 ) {
-                    labels.forEach { (key, value) ->
-                        KeyValueRow(key, value, copyable = true, monospace = true)
+                    labels.forEach { (name, value) ->
+                        key(name) { MetadataEntryRow(name, value) }
                     }
                 }
             }
@@ -868,8 +981,8 @@ private fun SummaryTab(
                         }
                     },
                 ) {
-                    annotations.forEach { (key, value) ->
-                        KeyValueRow(key, value, copyable = true, monospace = true)
+                    annotations.forEach { (name, value) ->
+                        key(name) { MetadataEntryRow(name, value) }
                     }
                 }
             }
@@ -877,9 +990,60 @@ private fun SummaryTab(
     }
 }
 
+/**
+ * One label or annotation. Keys such as `app.kubernetes.io/managed-by` and values such as the
+ * last-applied configuration are both long, so the key sits above a value that has the full width
+ * instead of sharing a row with it. The value is clamped, and a tap shows or hides the rest.
+ */
+@Composable
+private fun MetadataEntryRow(key: String, value: String) {
+    val context = LocalContext.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var clamped by remember(value) { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                enabled = clamped || expanded,
+                onClickLabel = stringResource(
+                    if (expanded) R.string.detail_value_collapse else R.string.detail_value_expand,
+                ),
+            ) { expanded = !expanded }
+            .padding(horizontal = Spacing.CardPadding, vertical = 6.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = key,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(2.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                maxLines = if (expanded) Int.MAX_VALUE else COLLAPSED_VALUE_LINES,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { clamped = it.hasVisualOverflow },
+            )
+        }
+        IconButton(
+            onClick = { context.copyToClipboard(key, value) },
+            modifier = Modifier.size(32.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.ContentCopy,
+                contentDescription = stringResource(R.string.action_copy_named, key),
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun YamlTab(
     yaml: String,
+    loading: Boolean,
     editing: Boolean,
     dirty: Boolean,
     onEdit: () -> Unit,
@@ -889,9 +1053,15 @@ private fun YamlTab(
     onApply: () -> Unit,
 ) {
     val context = LocalContext.current
+    // Nothing to edit, copy or share until the first conversion has produced the text.
+    val preparing = loading && yaml.isEmpty()
     Column(
         Modifier
             .fillMaxSize()
+            // The activity is edge-to-edge, so the keyboard covers the window instead of resizing
+            // it. The pane gives up that space itself, which keeps the editor's last lines and
+            // the cursor above the keyboard.
+            .imePadding()
             .padding(start = Spacing.ScreenPadding, end = Spacing.ScreenPadding, bottom = Spacing.ScreenPadding),
     ) {
         Row(
@@ -901,21 +1071,23 @@ private fun YamlTab(
         ) {
             if (!editing) {
                 // Edit is the primary move on this tab; copy and share stay secondary.
-                FilledTonalButton(onClick = onEdit) {
+                FilledTonalButton(onClick = onEdit, enabled = !preparing) {
                     Icon(Icons.Filled.Edit, contentDescription = null, Modifier.size(16.dp))
                     Spacer(Modifier.size(6.dp))
                     Text(stringResource(R.string.detail_edit))
                 }
-                OutlinedButton(onClick = {
-                    context.copyToClipboard("yaml", yaml)
-                }) {
+                OutlinedButton(
+                    onClick = { context.copyToClipboard("yaml", yaml) },
+                    enabled = !preparing,
+                ) {
                     Icon(Icons.Filled.ContentCopy, contentDescription = null, Modifier.size(16.dp))
                     Spacer(Modifier.size(6.dp))
                     Text(stringResource(R.string.action_copy))
                 }
-                IconButton(onClick = {
-                    dev.rafa.kubemobile.ui.shareText(context, "yaml", yaml)
-                }) {
+                IconButton(
+                    onClick = { dev.rafa.kubemobile.ui.shareText(context, "yaml", yaml) },
+                    enabled = !preparing,
+                ) {
                     Icon(
                         imageVector = Icons.Filled.Share,
                         contentDescription = stringResource(R.string.action_share),
@@ -935,8 +1107,8 @@ private fun YamlTab(
             }
         }
         Spacer(Modifier.size(Spacing.ItemGap))
-        if (editing) {
-            OutlinedTextField(
+        when {
+            editing -> OutlinedTextField(
                 value = yaml,
                 onValueChange = onChange,
                 modifier = Modifier.fillMaxSize(),
@@ -945,26 +1117,56 @@ private fun YamlTab(
                 shape = KubeShapes.Field,
                 colors = softFieldColors(),
             )
-        } else {
-            SecondaryText(stringResource(R.string.detail_yaml_readonly))
-            Spacer(Modifier.size(Spacing.ItemGap))
-            Surface(
-                shape = KubeShapes.Field,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxSize(),
+
+            preparing -> LoadingState(label = stringResource(R.string.state_loading))
+
+            else -> {
+                SecondaryText(stringResource(R.string.detail_yaml_readonly))
+                Spacer(Modifier.size(Spacing.ItemGap))
+                YamlViewer(yaml = yaml, modifier = Modifier.fillMaxSize())
+            }
+        }
+    }
+}
+
+/**
+ * The read-only YAML, one lazily composed row per line. A single text block has to measure the
+ * whole document before showing any of it, which stalls on a manifest of thousands of lines; here
+ * only the lines on screen are laid out. Selection therefore reaches the visible lines only, and
+ * Copy covers the whole document.
+ */
+@Composable
+private fun YamlViewer(yaml: String, modifier: Modifier = Modifier) {
+    val lines = remember(yaml) { yaml.trimEnd('\n').lines() }
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = LocalTextStyle.current.merge(
+        TextStyle(fontFamily = FontFamily.Monospace, fontSize = YAML_FONT_SIZE),
+    )
+    // The list is as wide as its widest composed row. Rows get the width of the longest line up
+    // front, or the sideways scroll range would jump whenever that line scrolled off screen.
+    val lineWidth = remember(lines, style, density) {
+        val sample = measurer.measure(YAML_COLUMN_SAMPLE, style, softWrap = false, maxLines = 1).size.width
+        val columns = lines.maxOf { it.length }.coerceAtMost(YAML_STABLE_COLUMNS)
+        with(density) { (sample.toFloat() * columns / YAML_COLUMN_SAMPLE.length).toDp() }
+    }
+    Surface(
+        shape = KubeShapes.Field,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier,
+    ) {
+        SelectionContainer {
+            // Long lines scroll sideways instead of wrapping, so YAML indentation stays legible.
+            // One scroll state moves every line together.
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .horizontalScroll(rememberScrollState()),
+                contentPadding = PaddingValues(Spacing.ChipPadding),
             ) {
-                SelectionContainer {
-                    Column(
-                        Modifier
-                            .verticalScroll(rememberScrollState())
-                            .padding(Spacing.ChipPadding),
-                    ) {
-                        // Long lines scroll sideways instead of wrapping, so YAML indentation stays legible.
-                        Box(Modifier.horizontalScroll(rememberScrollState())) {
-                            MonoText(yaml, fontSize = 11.sp)
-                        }
-                    }
+                items(lines) { line ->
+                    MonoText(line, modifier = Modifier.widthIn(min = lineWidth), fontSize = YAML_FONT_SIZE)
                 }
             }
         }
@@ -989,7 +1191,8 @@ private fun EventsTab(
         )
 
         else -> LazyColumn(contentPadding = PaddingValues(bottom = ListBottomPadding)) {
-            items(events) { event -> EventCard(event) }
+            // Every event here is about the object in the title, so the card does not repeat it.
+            items(events) { event -> EventCard(event, showObject = false) }
         }
     }
 }
@@ -1523,6 +1726,8 @@ private fun DrainDialog(
 @Composable
 private fun RevisionPickerDialog(
     revisions: List<RevisionOption>,
+    loading: Boolean,
+    error: dev.rafa.kubemobile.ui.UiError?,
     onDismiss: () -> Unit,
     onPick: (Long?) -> Unit,
 ) {
@@ -1530,7 +1735,9 @@ private fun RevisionPickerDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.detail_undo_revision)) },
         text = {
-            if (revisions.isEmpty()) {
+            // The list is fetched when the dialog opens. An older one is never offered meanwhile:
+            // an undo renumbers revisions, so a stale entry could name one that no longer exists.
+            if (loading) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.size(Spacing.ChipPadding))
@@ -1547,6 +1754,19 @@ private fun RevisionPickerDialog(
                                 .clip(KubeShapes.Field)
                                 .clickable { onPick(null) },
                         )
+                    }
+                    if (error != null && revisions.isEmpty()) {
+                        // Going back one revision needs no list, so it stays on offer above.
+                        item {
+                            SecondaryText(
+                                text = error.message,
+                                modifier = Modifier.padding(
+                                    horizontal = Spacing.CardPadding,
+                                    vertical = Spacing.ItemGap,
+                                ),
+                                maxLines = 3,
+                            )
+                        }
                     }
                     items(revisions) { option ->
                         ListItem(
@@ -1610,47 +1830,6 @@ private fun ArgoSyncDialog(
         confirmButton = {
             TextButton(onClick = { onSync(revision.takeIf { it.isNotBlank() }, prune, dryRun) }) {
                 Text(stringResource(R.string.action_sync))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-        },
-    )
-}
-
-@Composable
-private fun ScaleDialog(
-    name: String,
-    current: Int,
-    onDismiss: () -> Unit,
-    onConfirm: (Int) -> Unit,
-) {
-    var value by remember { mutableStateOf(current.coerceAtLeast(0).toString()) }
-    val parsed = value.toIntOrNull()
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.list_scale_title, name)) },
-        text = {
-            Column {
-                Text(stringResource(R.string.detail_scale_current, current))
-                Spacer(Modifier.size(Spacing.ChipPadding))
-                OutlinedTextField(
-                    value = value,
-                    onValueChange = { value = it.filter(Char::isDigit).take(5) },
-                    label = { Text(stringResource(R.string.list_scale_body)) },
-                    singleLine = true,
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = KubeShapes.Field,
-                    colors = softFieldColors(),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { parsed?.let(onConfirm) }, enabled = parsed != null) {
-                Text(stringResource(R.string.action_apply))
             }
         },
         dismissButton = {

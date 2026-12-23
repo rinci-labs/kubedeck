@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Helm list -->
+    <string name="helm_no_matches_body">No release name, chart, namespace or app version contains “%1$s”. Clear the search to see every release in this scope.</string>
+
+    <!-- Helm release -->
+    <string name="helm_overrides">Overrides</string>
+    <string name="helm_manifest_resources">Resources</string>
+    <string name="helm_manifest_no_matches">No resource name or kind in this revision contains “%1$s”.</string>
+    <plurals name="helm_uninstall_problem_count">
+        <item quantity="one">Uninstall finished with %1$d problem</item>
+        <item quantity="other">Uninstall finished with %1$d problems</item>
+    </plurals>
+
+    <!-- Flux -->
+    <string name="flux_suspend_done">Suspended %1$s</string>
+    <string name="flux_resume_done">Resumed %1$s</string>
+
+    <!-- Argo CD -->
+    <string name="argo_refresh_requested">Refresh requested</string>
+    <string name="argo_hard_refresh_requested">Hard refresh requested</string>
+    <string name="argo_terminate_title">Terminate the operation on %1$s?</string>
+    <string name="argo_terminate_body">This stops the operation that is running on this Application now, such as a sync in progress.</string>
+</resources>

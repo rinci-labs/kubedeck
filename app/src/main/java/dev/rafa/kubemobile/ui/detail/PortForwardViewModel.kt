@@ -170,7 +170,6 @@ class PortForwardViewModel(
             forward.events.collect { event ->
                 when (event) {
                     is PortForwardEvent.Started -> Unit
-                    is PortForwardEvent.Data -> Unit
                     is PortForwardEvent.Failure -> {
                         _state.value = _state.value.copy(
                             forwards = _state.value.forwards.map {

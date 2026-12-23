@@ -3,6 +3,7 @@ package dev.rafa.kubemobile.ui.detail
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.LogOptions
 import dev.rafa.kubemobile.k8s.Logs
 import dev.rafa.kubemobile.k8s.arrayAt
@@ -10,14 +11,35 @@ import dev.rafa.kubemobile.k8s.str
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.UiError
 import dev.rafa.kubemobile.ui.toUiError
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import java.util.concurrent.atomic.AtomicLong
 
-private const val MAX_LINES = 4000
+/** Tail options offered in the options sheet. */
+val LOG_TAIL_OPTIONS = listOf(100, 500, 1000, 5000)
+
+/**
+ * Lines kept in the transcript; beyond this the oldest are dropped. It is the largest tail on
+ * offer, so every tail option can be shown whole.
+ */
+private val MAX_LINES = LOG_TAIL_OPTIONS.max()
+
+/** How often new lines reach the screen while a stream is busy. */
+private const val PUBLISH_INTERVAL_MILLIS = 100L
+
+/**
+ * How long the screen may be out of view before its stream is closed. Long enough for a rotation,
+ * which hides and shows the screen within a moment, to keep the stream and the transcript.
+ */
+private const val BACKGROUND_GRACE_MILLIS = 3_000L
 
 /** The most pods a single merged view will follow at once. */
 const val MAX_MERGED_PODS = 20
@@ -41,9 +63,20 @@ data class LogsPodOption(
     val phase: String,
 )
 
+/**
+ * One line of the transcript. [id] is unique for the life of the view model, so a row keeps its
+ * identity when older lines are dropped above it. [severity] is [logSeverity] of the message,
+ * worked out once when the line arrives instead of every time the list is filtered or drawn.
+ */
+data class LogLine(
+    val id: Long,
+    val text: String,
+    val severity: Int,
+)
+
 /** Log view state, deliberately independent of the composable so rotation does not drop the tail. */
 data class LogsUiState(
-    val lines: List<String> = emptyList(),
+    val lines: List<LogLine> = emptyList(),
     val streaming: Boolean = false,
     val error: UiError? = null,
     val followed: Boolean = true,
@@ -89,8 +122,25 @@ class LogsViewModel(
     private val _state = MutableStateFlow(LogsUiState())
     val state: StateFlow<LogsUiState> = _state.asStateFlow()
 
+    /**
+     * The transcript. Only the main thread touches it, a batch of lines at a time;
+     * [LogsUiState.lines] is the copy taken after each batch.
+     */
+    private val transcript = ArrayDeque<LogLine>()
+
+    /** Shared by every stream this view model opens, so an id is never handed out twice. */
+    private val nextLineId = AtomicLong()
+
     private var streamJob: Job? = null
     private var resolveJob: Job? = null
+    private var backgroundJob: Job? = null
+
+    /** True once the screen has been out of view for longer than the grace period. */
+    private var inBackground = false
+
+    /** True when a stream was closed, or not opened, only because the screen was out of view. */
+    private var resumeOnReturn = false
+
     private var podNamespace: String = ""
     /** The Pod or the workload being viewed; the object name either way. */
     private var podName: String = ""
@@ -107,6 +157,7 @@ class LogsViewModel(
         }
         podNamespace = namespace
         podName = pod
+        transcript.clear()
         val saved = savedState.get<String>(KEY_CONTAINER) ?: initialContainer
         _state.value = _state.value.copy(
             container = saved,
@@ -169,7 +220,7 @@ class LogsViewModel(
         _state.value = _state.value.copy(podsLoading = true, podsError = null)
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            runCatching { orderPods(resolveWorkloadPods(app, kind, podName, podNamespace)) }
+            runCatchingCancellable { orderPods(resolveWorkloadPods(app, kind, podName, podNamespace)) }
                 .onSuccess { found ->
                     _state.value = _state.value.copy(
                         pods = found,
@@ -177,7 +228,7 @@ class LogsViewModel(
                         discoveredPods = found.size,
                         selectedPod = found.firstOrNull()?.name,
                     )
-                    restart()
+                    if (inBackground) resumeOnReturn = true else restart()
                 }
                 .onFailure {
                     _state.value = _state.value.copy(
@@ -207,26 +258,26 @@ class LogsViewModel(
 
     fun setAllPods(all: Boolean) {
         if (_state.value.allPods == all) return
-        _state.value = _state.value.copy(allPods = all, lines = emptyList())
+        _state.value = _state.value.copy(allPods = all)
         restart()
     }
 
     fun setSelectedPod(name: String) {
         if (_state.value.selectedPod == name && !_state.value.allPods) return
-        _state.value = _state.value.copy(allPods = false, selectedPod = name, lines = emptyList())
+        _state.value = _state.value.copy(allPods = false, selectedPod = name)
         loadContainers(name)
         restart()
     }
 
     fun setContainer(container: String) {
         savedState[KEY_CONTAINER] = container
-        _state.value = _state.value.copy(container = container, lines = emptyList())
+        _state.value = _state.value.copy(container = container)
         restart()
     }
 
     fun setTail(tail: Int) {
         savedState[KEY_TAIL] = tail
-        _state.value = _state.value.copy(tailLines = tail, lines = emptyList())
+        _state.value = _state.value.copy(tailLines = tail)
         restart()
     }
 
@@ -238,7 +289,7 @@ class LogsViewModel(
 
     fun setSince(seconds: Long?) {
         savedState[KEY_SINCE] = seconds
-        _state.value = _state.value.copy(sinceSeconds = seconds, lines = emptyList())
+        _state.value = _state.value.copy(sinceSeconds = seconds)
         restart()
     }
 
@@ -250,26 +301,30 @@ class LogsViewModel(
         _state.value = _state.value.copy(minSeverity = value)
     }
 
-    /** Empties the transcript; a live stream keeps appending new lines after it. */
+    /**
+     * Empties the transcript; a live stream keeps appending new lines after it. An empty list has
+     * no position to keep, so auto-scroll is on again for what comes next.
+     */
     fun clear() {
-        _state.value = _state.value.copy(lines = emptyList())
+        transcript.clear()
+        _state.value = _state.value.copy(lines = emptyList(), followed = true)
     }
 
     fun setTimestamps(value: Boolean) {
         savedState[KEY_TIMESTAMPS] = value
-        _state.value = _state.value.copy(timestamps = value, lines = emptyList())
+        _state.value = _state.value.copy(timestamps = value)
         restart()
     }
 
     fun setFollow(value: Boolean) {
         savedState[KEY_FOLLOW] = value
-        _state.value = _state.value.copy(follow = value, lines = emptyList())
+        _state.value = _state.value.copy(follow = value)
         restart()
     }
 
     fun setPrevious(value: Boolean) {
         savedState[KEY_PREVIOUS] = value
-        _state.value = _state.value.copy(previous = value, lines = emptyList())
+        _state.value = _state.value.copy(previous = value)
         restart()
     }
 
@@ -282,7 +337,10 @@ class LogsViewModel(
     /* Streaming                                                                                 */
     /* ---------------------------------------------------------------------------------------- */
 
-    /** (Re)starts the stream for the current selection. */
+    /**
+     * (Re)starts the stream for the current selection. The transcript starts over with it: the new
+     * stream sends its own tail, which would otherwise repeat the lines already shown.
+     */
     fun restart() {
         val session = app.session ?: run {
             _state.value = _state.value.copy(error = missingCluster())
@@ -295,57 +353,103 @@ class LogsViewModel(
             else -> listOfNotNull(current.selectedPod)
         }
         streamJob?.cancel()
+        transcript.clear()
         if (targets.isEmpty()) {
             // A workload can legitimately own no pods; say so rather than opening a silent stream.
             _state.value = current.copy(streaming = false, lines = emptyList())
             return
         }
+        val tagged = targets.size > 1
         _state.value = current.copy(
+            lines = emptyList(),
             streaming = true,
             error = null,
             followed = true,
             trackedPods = targets.size,
-            tagged = targets.size > 1,
+            tagged = tagged,
         )
         streamJob = viewModelScope.launch {
             val options = LogOptions(
                 // A merged view always reads every container of each pod; picking one container
                 // across different pods would silently drop the others.
-                container = if (targets.size > 1) null else current.container,
+                container = if (tagged) null else current.container,
                 tailLines = current.tailLines,
                 follow = current.follow,
                 timestamps = current.timestamps,
                 sinceSeconds = current.sinceSeconds,
                 previous = current.previous,
             )
-            val flow = if (targets.size > 1) {
+            val source = if (tagged) {
                 Logs.streamMerged(session.connection, podNamespace, targets, options, tagPodNames = true)
             } else {
                 Logs.stream(session.connection, podNamespace, targets.first(), options)
             }
-            runCatching {
-                flow.collect { line ->
-                    val next = _state.value.lines + line
-                    _state.value = _state.value.copy(
-                        lines = if (next.size > MAX_LINES) next.takeLast(MAX_LINES) else next,
-                    )
-                }
+            // Lines are classified and gathered into batches off the main thread, which then only
+            // adds each batch to the transcript: a burst costs a few updates, not one per line.
+            runCatchingCancellable {
+                source
+                    .map { text ->
+                        // A pod's name is not part of what it logged, and must not colour it.
+                        val message = if (tagged) text.substringAfter(POD_TAG_SEPARATOR) else text
+                        LogLine(nextLineId.getAndIncrement(), text, logSeverity(message))
+                    }
+                    .batched(PUBLISH_INTERVAL_MILLIS, MAX_LINES)
+                    .flowOn(Dispatchers.Default)
+                    .collect { batch -> append(batch) }
             }
                 .onSuccess { _state.value = _state.value.copy(streaming = false) }
                 .onFailure { error ->
-                    if (error is kotlinx.coroutines.CancellationException) return@onFailure
                     _state.value = _state.value.copy(streaming = false, error = error.toUiError())
                 }
         }
     }
 
+    private fun append(batch: List<LogLine>) {
+        transcript.addAll(batch)
+        while (transcript.size > MAX_LINES) transcript.removeFirst()
+        _state.value = _state.value.copy(lines = transcript.toList())
+    }
+
+    /** Stops the stream because the user asked; it stays stopped until they start it again. */
     fun stop() {
+        resumeOnReturn = false
+        cancelStream()
+    }
+
+    private fun cancelStream() {
         streamJob?.cancel()
         streamJob = null
         _state.value = _state.value.copy(streaming = false)
     }
 
-    fun fullText(): String = _state.value.lines.joinToString("\n")
+    /**
+     * The screen went out of view. A stream that nobody can see still holds a connection per pod
+     * and spends battery and data, so it is closed once the grace period has passed.
+     */
+    fun onScreenHidden() {
+        backgroundJob?.cancel()
+        backgroundJob = viewModelScope.launch {
+            delay(BACKGROUND_GRACE_MILLIS)
+            inBackground = true
+            if (streamJob?.isActive == true) {
+                resumeOnReturn = true
+                cancelStream()
+            }
+        }
+    }
+
+    /** The screen is in view again; reopens the stream that [onScreenHidden] closed, if any. */
+    fun onScreenShown() {
+        backgroundJob?.cancel()
+        backgroundJob = null
+        inBackground = false
+        if (resumeOnReturn) {
+            resumeOnReturn = false
+            restart()
+        }
+    }
+
+    fun fullText(): String = transcript.joinToString("\n") { it.text }
 
     private fun missingCluster(): UiError {
         val text = app.getApplication<android.app.Application>()
@@ -367,11 +471,11 @@ class LogsViewModel(
         private const val KEY_SINCE = "logs.since"
         private const val KEY_FOLLOW = "logs.follow"
         private const val KEY_PREVIOUS = "logs.previous"
+
+        /** What `Logs.streamMerged` puts between a pod's name and each of its lines. */
+        private const val POD_TAG_SEPARATOR = " | "
     }
 }
-
-/** Tail options offered in the options sheet. */
-val LOG_TAIL_OPTIONS = listOf(100, 500, 1000, 5000)
 
 /** Time windows offered in the options sheet, as (label, seconds); null means no window. */
 val LOG_SINCE_OPTIONS: List<Pair<String, Long?>> = listOf(

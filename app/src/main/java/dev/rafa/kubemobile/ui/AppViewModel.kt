@@ -17,6 +17,8 @@ import dev.rafa.kubemobile.config.ClusterProfile
 import dev.rafa.kubemobile.data.ClusterSession
 import dev.rafa.kubemobile.data.ClusterStore
 import dev.rafa.kubemobile.data.KubeRepository
+import dev.rafa.kubemobile.data.connectsLike
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.cloud.CloudTokens
 import dev.rafa.kubemobile.k8s.ApiCatalog
 import kotlinx.coroutines.Job
@@ -51,7 +53,7 @@ sealed interface SessionState {
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val store = ClusterStore(application)
-    val repository = KubeRepository(application)
+    val repository = KubeRepository(application, viewModelScope)
 
     val updateManager = UpdateManager(application)
 
@@ -83,14 +85,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _updateAvailable.value = release
     }
 
-    val profiles: StateFlow<List<ClusterProfile>> =
-        store.profiles.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private val _profiles = MutableStateFlow<List<ClusterProfile>>(emptyList())
+    val profiles: StateFlow<List<ClusterProfile>> = _profiles.asStateFlow()
+
+    /**
+     * False until the stored clusters were read once. Until then an empty [profiles] says nothing:
+     * the store is decrypted off the main thread, so the list arrives a moment after launch, and a
+     * screen that took "empty" for "none" would flash its no-clusters state at every start.
+     */
+    private val _profilesLoaded = MutableStateFlow(false)
+    val profilesLoaded: StateFlow<Boolean> = _profilesLoaded.asStateFlow()
 
     val activeId: StateFlow<String?> =
         store.activeId.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
     val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            store.profiles.collect { stored ->
+                // The list first, the flag second: nobody may see "loaded" beside the old list.
+                _profiles.value = stored
+                _profilesLoaded.value = true
+            }
+        }
+        viewModelScope.launch {
+            repository.catalogRefreshed.collect { refreshed ->
+                // A session opened from a stored snapshot was found to serve something else. Its
+                // catalog is already replaced; publishing it again is what makes the screens look.
+                if (refreshed === session) _sessionState.value = SessionState.Ready(refreshed, refreshed.catalog)
+            }
+        }
+    }
 
     private val _namespaces = MutableStateFlow<List<String>>(emptyList())
     val namespaces: StateFlow<List<String>> = _namespaces.asStateFlow()
@@ -122,10 +149,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val connectLock = Mutex()
     private var namespaceJob: Job? = null
 
+    /**
+     * The cluster in use: the connected one, else the one last made active, else the first stored.
+     * The stored copy is preferred over the one the session was opened with, which keeps the name
+     * and default namespace it had at that moment and so misses an edit made while connected.
+     */
     val activeProfile: ClusterProfile?
-        get() = (sessionState.value as? SessionState.Ready)?.session?.profile
-            ?: profiles.value.firstOrNull { it.id == activeId.value }
-            ?: profiles.value.firstOrNull()
+        get() {
+            val live = session?.profile
+            val stored = profiles.value
+            val wanted = live?.id ?: activeId.value
+            return stored.firstOrNull { it.id == wanted } ?: live ?: stored.firstOrNull()
+        }
 
     val session: ClusterSession?
         get() = (sessionState.value as? SessionState.Ready)?.session
@@ -145,7 +180,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Fire-and-forget connect used by retry buttons; failures land in [sessionState]. */
     fun connectInBackground(profile: ClusterProfile, forceDiscovery: Boolean = false) {
         viewModelScope.launch {
-            runCatching { connect(profile, forceDiscovery) }.onFailure { notify(it.shortMessage()) }
+            runCatchingCancellable { connect(profile, forceDiscovery) }.onFailure { notify(it.shortMessage()) }
         }
     }
 
@@ -156,13 +191,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Opens (or reuses) the session for [profile] and loads discovery. Concurrent callers share the
      * same attempt. On success the profile is marked active and its namespace list is refreshed.
+     *
+     * The live session is reused only while it still connects the way [profile] says. After an
+     * edit to the address, the TLS settings or a credential it does not, and a new one is opened.
      */
     suspend fun connect(profile: ClusterProfile, forceDiscovery: Boolean = false): ClusterSession {
-        val current = session
-        if (!forceDiscovery && current != null && current.profile.id == profile.id) return current
+        if (!forceDiscovery) liveSessionFor(profile)?.let { return it }
         return connectLock.withLock {
-            val inside = session
-            if (!forceDiscovery && inside != null && inside.profile.id == profile.id) return@withLock inside
+            if (!forceDiscovery) liveSessionFor(profile)?.let { return@withLock it }
             _sessionState.value = SessionState.Connecting(profile)
             val loaded = try {
                 repository.session(profile, forceDiscovery)
@@ -171,18 +207,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 throw error
             }
             _sessionState.value = SessionState.Ready(loaded, loaded.catalog)
-            runCatching { store.setActive(profile.id) }
-            runCatching { store.touch(profile.id) }
+            // Bookkeeping only: the session is ready without it, so the caller does not wait for
+            // the store to be decrypted and encrypted again.
+            viewModelScope.launch { runCatchingCancellable { store.markUsed(profile.id) } }
             refreshNamespaces(loaded)
             loaded
         }
     }
 
+    private fun liveSessionFor(profile: ClusterProfile): ClusterSession? =
+        session?.takeIf { it.profile.connectsLike(profile) }
+
     fun refreshNamespaces(target: ClusterSession? = session) {
         val cluster = target ?: return
         namespaceJob?.cancel()
         namespaceJob = viewModelScope.launch {
-            val values = runCatching { cluster.loadNamespaces() }.getOrNull() ?: cluster.namespaces
+            val values = runCatchingCancellable { cluster.loadNamespaces() }.getOrNull() ?: cluster.namespaces
             if (cluster === session) _namespaces.value = values
         }
     }
@@ -192,7 +232,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _namespaces.value = emptyList()
     }
 
-    /** Drops cached discovery, list caches and pooled connections for the active cluster. */
+    /** Drops the active cluster's stored discovery, session and HTTP clients, then connects again. */
     fun reloadDiscovery() {
         val profile = activeProfile ?: return
         repository.invalidate(profile.id)
@@ -249,18 +289,46 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun setActive(id: String) {
         store.setActive(id)
         val profile = profileById(id) ?: return
-        runCatching { connect(profile) }.onFailure { notify(it.shortMessage()) }
+        runCatchingCancellable { connect(profile) }.onFailure { notify(it.shortMessage()) }
     }
 
-    suspend fun upsert(profiles: List<ClusterProfile>): List<ClusterProfile> = store.upsert(profiles)
-
-    suspend fun update(profile: ClusterProfile) {
-        store.update(profile)
-        if (session?.profile?.id == profile.id) {
-            // TLS material or the token may have changed; the pooled client must be rebuilt.
-            repository.invalidate(profile.id)
-            runCatching { connect(profile, forceDiscovery = false) }
+    /**
+     * Stores imported or added clusters. One that replaces a stored cluster and connects
+     * differently (a new token, another CA) gets the same treatment as an edit, so the old
+     * credential is not what a live session keeps using.
+     */
+    suspend fun upsert(profiles: List<ClusterProfile>): List<ClusterProfile> {
+        val before = this.profiles.value.associateBy { it.id }
+        val saved = store.upsert(profiles)
+        saved.forEach { profile ->
+            val replaced = before[profile.id] ?: return@forEach
+            if (!replaced.connectsLike(profile)) rebuildConnection(profile)
         }
+        return saved
+    }
+
+    /** Drops everything built from a profile's old values and, if it is the live one, opens it again. */
+    private fun rebuildConnection(profile: ClusterProfile) {
+        val live = session?.profile?.id == profile.id
+        repository.invalidate(profile.id)
+        CloudTokens.forget(profile.id)
+        // Not awaited: the change is saved, and a failure to connect is the session's to report.
+        if (live) connectInBackground(profile)
+    }
+
+    /**
+     * Saves an edited profile. When the edit changes how the cluster is reached or signed in to
+     * (TLS verification, a certificate, a token, the cloud credential), everything built from the
+     * old values is dropped and a live session is opened again, so the change takes effect now
+     * and not at the next launch. A new name or default namespace needs none of that.
+     */
+    suspend fun update(profile: ClusterProfile) {
+        val stored = profileById(profile.id)
+        val live = session?.profile?.takeIf { it.id == profile.id }
+        store.update(profile)
+        val connectsAsBefore = stored != null && stored.connectsLike(profile) &&
+            (live == null || live.connectsLike(profile))
+        if (!connectsAsBefore) rebuildConnection(profile)
     }
 
     suspend fun updateProfile(profile: ClusterProfile) = update(profile)

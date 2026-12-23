@@ -20,7 +20,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Tune
@@ -58,7 +57,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
@@ -74,6 +72,7 @@ import dev.rafa.kubemobile.ui.components.LoadingState
 import dev.rafa.kubemobile.ui.components.SecondaryText
 import dev.rafa.kubemobile.ui.components.softFieldColors
 import dev.rafa.kubemobile.ui.screenViewModel
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,24 +92,30 @@ fun TerminalScreen(
     // `/api/v1/namespaces//pods//exec`, which collapses to a 404 route on the API server.
     LaunchedEffect(namespace, pod) { vm.start(namespace, pod, initialContainer) }
 
-    // Full-screen TUIs (top, vim, htop) get a phone-sized grid instead of the server's 80x24
-    // default, derived from the transcript viewport and the monospace glyph box.
+    // The shell gets a phone-sized grid instead of the server's 80x24 default, derived from the
+    // transcript viewport and the monospace glyph box, so it wraps where the screen does.
     var terminalPixels by remember { mutableStateOf(0 to 0) }
     val density = LocalDensity.current
-    val cellWidthPx = with(density) { TERMINAL_CELL_WIDTH_DP.dp.toPx() }
-    val cellHeightPx = with(density) { TERMINAL_CELL_HEIGHT_DP.dp.toPx() }
+    val cellWidthPx = with(density) { TERMINAL_CELL_WIDTH_SP.sp.toPx() }
+    val cellHeightPx = with(density) { TERMINAL_CELL_HEIGHT_SP.sp.toPx() }
+    val guttersPx = with(density) { (Spacing.ScreenPadding * 2).toPx() }
     LaunchedEffect(terminalPixels, state.status) {
         val (width, height) = terminalPixels
         if (width > 0 && height > 0 && state.status == TerminalStatus.OPEN) {
+            // The keyboard slides in over many frames, each a new size, and a shell redraws its
+            // prompt for every one it is told about. Only the size it settles on is sent.
+            delay(RESIZE_SETTLE_MILLIS)
             vm.onResize(
-                columns = (width / cellWidthPx).toInt().coerceAtLeast(20),
+                columns = ((width - guttersPx) / cellWidthPx).toInt().coerceAtLeast(20),
                 rows = (height / cellHeightPx).toInt().coerceAtLeast(5),
             )
         }
     }
 
-    LaunchedEffect(state.lines.size) {
-        if (state.lines.isNotEmpty()) listState.scrollToItem(state.lines.lastIndex)
+    // Keyed on the lines themselves, not their count: once the scrollback is full the count stops
+    // changing while the text keeps moving. The banner is item 0, so the last line sits at `size`.
+    LaunchedEffect(state.lines) {
+        if (state.lines.isNotEmpty()) listState.scrollToItem(state.lines.size)
     }
 
     Scaffold(
@@ -180,8 +185,9 @@ fun TerminalScreen(
                         LoadingState(label = stringResource(R.string.terminal_connecting))
 
                     // A live session always gets the transcript view, even before the first byte
-                    // arrives, so the banner and the cursor area are visible.
-                    state.status == TerminalStatus.OPEN -> Surface(
+                    // arrives, so the banner and the cursor area are visible. A session that has
+                    // ended keeps it for as long as there is output to read back.
+                    state.status == TerminalStatus.OPEN || state.lines.isNotEmpty() -> Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         modifier = Modifier
                             .fillMaxSize()
@@ -211,7 +217,7 @@ fun TerminalScreen(
                                             ),
                                             color = MaterialTheme.colorScheme.primary,
                                         )
-                                        if (state.lines.isEmpty()) {
+                                        if (state.lines.isEmpty() && state.status == TerminalStatus.OPEN) {
                                             Text(
                                                 text = stringResource(R.string.terminal_waiting),
                                                 style = TextStyle(
@@ -242,7 +248,8 @@ fun TerminalScreen(
                         }
                     }
 
-                    state.status == TerminalStatus.FAILED && state.lines.isEmpty() -> ErrorState(
+                    // No session was ever accepted: the connection is what failed.
+                    state.status == TerminalStatus.FAILED && state.banner.isBlank() -> ErrorState(
                         error = state.error ?: dev.rafa.kubemobile.ui.UiError(
                             R.string.state_error,
                             stringResource(R.string.terminal_closed_body),
@@ -251,7 +258,7 @@ fun TerminalScreen(
                         onRetry = vm::connect,
                     )
 
-                    // Closed with nothing produced: almost always a container without that shell
+                    // Ended with nothing produced: almost always a container without that shell
                     // (distroless/scratch images) rather than a transport problem, so say so and
                     // surface whatever the server did send.
                     else -> EmptyState(
@@ -260,7 +267,7 @@ fun TerminalScreen(
                             append(stringResource(R.string.terminal_closed_hint))
                             state.error?.message?.takeIf { it.isNotBlank() }?.let {
                                 append(' ')
-                                append(it)
+                                append(stringResource(R.string.terminal_server_said, it))
                             }
                         },
                         actionLabel = stringResource(R.string.action_reconnect),
@@ -270,8 +277,11 @@ fun TerminalScreen(
             }
 
             // A rounded banner inside the gutter rather than a full-width slab, so the reconnect
-            // affordance reads as part of the session and not as a system-level alert.
-            if (state.status == TerminalStatus.CLOSED || state.status == TerminalStatus.FAILED) {
+            // affordance reads as part of the session and not as a system-level alert. It sits
+            // under the transcript of an ended session; with no transcript, the empty or error
+            // state above already says what happened and offers the one Reconnect.
+            val ended = state.status == TerminalStatus.CLOSED || state.status == TerminalStatus.FAILED
+            if (ended && state.lines.isNotEmpty()) {
                 InlineBanner(
                     title = stringResource(
                         if (state.status == TerminalStatus.FAILED) R.string.state_error else R.string.state_session_closed,
@@ -307,13 +317,16 @@ fun TerminalScreen(
 }
 
 /**
- * Glyph advance and line height of the 11sp monospace transcript, in pixels at the device density.
+ * Glyph advance and line height of the 11sp monospace transcript, which grow with the font scale.
  * The values mirror the `TextStyle` used by the transcript (`fontSize = 11.sp`,
  * `lineHeight = 15.sp`, monospace advance ≈ 0.6em) so `pods/exec` resize reports the same grid the
  * user actually sees.
  */
-private val TERMINAL_CELL_WIDTH_DP = 6.6f
-private val TERMINAL_CELL_HEIGHT_DP = 15f
+private const val TERMINAL_CELL_WIDTH_SP = 6.6f
+private const val TERMINAL_CELL_HEIGHT_SP = 15f
+
+/** How long the terminal must keep one size before the shell is told about it. */
+private const val RESIZE_SETTLE_MILLIS = 150L
 
 @Composable
 private fun ControlBar(
@@ -338,12 +351,6 @@ private fun ControlBar(
                 AssistChip(shape = KubeShapes.Pill, onClick = onCtrlC, label = { Text("^C") }, enabled = enabled)
                 AssistChip(shape = KubeShapes.Pill, onClick = onEscape, label = { Text("Esc") }, enabled = enabled)
                 AssistChip(shape = KubeShapes.Pill, onClick = onTab, label = { Text("Tab") }, enabled = enabled)
-                Spacer(Modifier.weight(1f))
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             Row(
                 Modifier.fillMaxWidth(),

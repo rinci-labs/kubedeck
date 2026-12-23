@@ -4,12 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.data.ClusterSession
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.ApiResource
 import dev.rafa.kubemobile.k8s.KubeList
 import dev.rafa.kubemobile.k8s.Metrics
 import dev.rafa.kubemobile.k8s.ResourceUsage
 import dev.rafa.kubemobile.k8s.YamlIo
 import dev.rafa.kubemobile.k8s.arrayAt
+import dev.rafa.kubemobile.k8s.bool
 import dev.rafa.kubemobile.k8s.long
 import dev.rafa.kubemobile.k8s.objAt
 import dev.rafa.kubemobile.k8s.resourceName
@@ -24,11 +26,13 @@ import dev.rafa.kubemobile.ui.humanAge
 import dev.rafa.kubemobile.ui.routeKey
 import dev.rafa.kubemobile.ui.shortMessage
 import dev.rafa.kubemobile.ui.toUiError
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -101,6 +105,10 @@ class ObjectDetailViewModel(
     private val _yamlEditing = MutableStateFlow(false)
     val yamlEditing: StateFlow<Boolean> = _yamlEditing.asStateFlow()
 
+    /** True while [yaml] is being produced for the object on screen. */
+    private val _yamlLoading = MutableStateFlow(false)
+    val yamlLoading: StateFlow<Boolean> = _yamlLoading.asStateFlow()
+
     private val _loading = MutableStateFlow(true)
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
 
@@ -164,7 +172,22 @@ class ObjectDetailViewModel(
     private var ref: ResourceRef? = null
     private var namespace: String? = null
     private var objectName: String = ""
+
+    /** The cluster the state below was loaded from; another one makes all of it stale. */
+    private var loadedClusterId: String? = null
+
+    /**
+     * The object [yaml] was generated from. Compared by identity, which is free and still exact:
+     * the state flow keeps its old instance when a reload returns an equal object.
+     */
+    private var yamlSource: JsonObject? = null
+
     private var loadJob: Job? = null
+    private var yamlJob: Job? = null
+    private var eventsJob: Job? = null
+    private var podsJob: Job? = null
+    private var replicaSetsJob: Job? = null
+    private var jobsJob: Job? = null
 
     val resource: ApiResource? get() = ref?.resolve(app.catalog)
 
@@ -219,31 +242,62 @@ class ObjectDetailViewModel(
         if (hasJobsTab) add(DetailTab.JOBS)
     }
 
+    /**
+     * Points the screen at an object and loads it. The screen calls this again whenever the
+     * session changes, which is what loads an object opened before any cluster was connected.
+     */
     fun start(resourceRef: ResourceRef, namespaceArg: String?, name: String) {
+        val clusterId = app.session?.profile?.id
+        // A lost session keeps what is on screen, since the editor may hold unsaved text. Only a
+        // session for another cluster, or the first one after none, makes the loaded state stale.
+        val clusterChanged = clusterId != null && clusterId != loadedClusterId
         val changed = ref?.key != resourceRef.key || this.namespace != namespaceArg || objectName != name
         ref = resourceRef
         namespace = namespaceArg
         objectName = name
-        if (changed) {
-            _yamlEditing.value = false
-            _yamlDirty.value = false
-            _events.value = null
-            _revisions.value = emptyList()
-            _replicaSets.value = emptyList()
-            _pods.value = emptyList()
-            _podsError.value = null
-            _jobs.value = emptyList()
-            _jobsError.value = null
+        if (clusterId != null) loadedClusterId = clusterId
+        if (changed || clusterChanged) {
+            reset()
             load()
         }
     }
 
-    fun load() {
-        val session = app.session ?: run {
-            _loading.value = false
-            _error.value = message(R.string.error_missing_cluster)
-            return
-        }
+    /** Drops everything held for the previous object or cluster, including requests in flight. */
+    private fun reset() {
+        listOf(loadJob, yamlJob, eventsJob, podsJob, replicaSetsJob, jobsJob).forEach { it?.cancel() }
+        _object.value = null
+        _containers.value = emptyList()
+        _error.value = null
+        _loading.value = true
+        _usage.value = null
+        _usageError.value = null
+        _yaml.value = ""
+        yamlSource = null
+        _yamlLoading.value = false
+        _yamlEditing.value = false
+        _yamlDirty.value = false
+        _events.value = null
+        _eventsError.value = null
+        _eventsLoading.value = false
+        _revisions.value = emptyList()
+        _replicaSets.value = emptyList()
+        _replicaSetsError.value = null
+        _replicaSetsLoading.value = false
+        _pods.value = emptyList()
+        _podsError.value = null
+        _podsLoading.value = false
+        _jobs.value = emptyList()
+        _jobsError.value = null
+        _jobsLoading.value = false
+    }
+
+    /**
+     * Loads the object. [reloadTab] is the tab that was open when the user asked for a refresh:
+     * its data comes from separate requests, so without it only the object above the tabs changes.
+     */
+    fun load(reloadTab: DetailTab? = null) {
+        // With no session the screen shows the connection gate, and calls start() once one is ready.
+        val session = app.session ?: return
         val resource = resource ?: run {
             _loading.value = false
             _error.value = message(R.string.error_generic_title)
@@ -253,53 +307,76 @@ class ObjectDetailViewModel(
         _loading.value = true
         _error.value = null
         loadJob = viewModelScope.launch {
-            val result = runCatching { app.repository.get(session, resource, objectName, namespace) }
+            val result = runCatchingCancellable { app.repository.get(session, resource, objectName, namespace) }
             result
                 .onSuccess { body ->
                     _object.value = body
                     _containers.value = containersOf(body)
-                    if (!_yamlDirty.value) {
-                        _yaml.value = runCatching { YamlIo.toYaml(body) }.getOrDefault("")
-                    }
-                    _loading.value = false
-                    if (resource.kind == "Deployment") loadRevisions()
-                    _usage.value = if (resource.kind == "Pod") loadUsage(session, body) else null
                 }
-                .onFailure {
-                    _loading.value = false
-                    _error.value = it.toUiError()
-                }
+                .onFailure { _error.value = it.toUiError() }
+            _loading.value = false
+            // Reloaded even when the object could not be read again: the tab does not depend on it.
+            reloadTab?.let { loadTab(it, force = true) }
+            val body = result.getOrNull() ?: return@launch
+            _usage.value = if (resource.kind == "Pod") loadUsage(session, body) else null
         }
     }
 
     fun loadEvents(force: Boolean = false) {
         val session = app.session ?: return
         val resource = resource ?: return
-        if (_events.value != null && !force) return
+        if (!force && (eventsJob?.isActive == true || _events.value != null)) return
+        eventsJob?.cancel()
         _eventsLoading.value = true
         _eventsError.value = null
-        viewModelScope.launch {
-            runCatching {
+        eventsJob = viewModelScope.launch {
+            runCatchingCancellable {
                 app.repository.eventsFor(session, namespace, resource.kind, objectName, limit = 200)
             }
-                .onSuccess {
-                    _events.value = it
-                    _eventsLoading.value = false
-                }
-                .onFailure {
-                    _eventsError.value = it.toUiError()
-                    _eventsLoading.value = false
-                }
+                .onSuccess { _events.value = it }
+                .onFailure { _eventsError.value = it.toUiError() }
+            _eventsLoading.value = false
         }
     }
 
+    /**
+     * Produces the YAML of the object on screen. Only the YAML tab calls this, so an object whose
+     * YAML is never opened never pays for the conversion, and it runs off the main thread because
+     * a large ConfigMap or CRD takes long enough there to stall the screen.
+     */
+    fun ensureYaml() {
+        val body = _object.value ?: return
+        if (_yamlDirty.value || yamlSource === body) return
+        yamlJob?.cancel()
+        _yamlLoading.value = true
+        yamlJob = viewModelScope.launch {
+            val text = runCatchingCancellable { withContext(Dispatchers.Default) { YamlIo.toYaml(body) } }
+                .getOrDefault("")
+            // Typing may have started while the conversion ran; the user's text wins.
+            if (!_yamlDirty.value) {
+                _yaml.value = text
+                yamlSource = body
+            }
+            _yamlLoading.value = false
+        }
+    }
+
+    /** Fetches the object again and replaces the editor buffer with it, dropping any edits. */
     fun refreshYaml() {
         val session = app.session ?: return
         val resource = resource ?: return
         viewModelScope.launch {
-            runCatching { app.repository.rawYaml(session, resource, objectName, namespace) }
-                .onSuccess {
-                    _yaml.value = it
+            runCatchingCancellable {
+                val fresh = app.repository.get(session, resource, objectName, namespace)
+                fresh to withContext(Dispatchers.Default) { YamlIo.toYaml(fresh) }
+            }
+                .onSuccess { (fresh, text) ->
+                    yamlJob?.cancel()
+                    _yamlLoading.value = false
+                    _object.value = fresh
+                    _containers.value = containersOf(fresh)
+                    _yaml.value = text
+                    yamlSource = _object.value
                     _yamlDirty.value = false
                     _yamlEditing.value = false
                 }
@@ -319,18 +396,33 @@ class ObjectDetailViewModel(
     fun discardYamlChanges() {
         _yamlEditing.value = false
         _yamlDirty.value = false
+        // The pane must stop showing the discarded text at once, so it is rebuilt from the object
+        // already held while a fresh copy is on its way.
+        yamlSource = null
+        ensureYaml()
         refreshYaml()
     }
 
     /**
      * Parses the editor buffer and verifies it still describes the object being viewed; a document
      * that renames or re-kinds the object would silently create something else, so it is refused.
+     * The parse runs off the main thread, so the verdict arrives through [onResult].
      */
-    fun planApply(): Result<JsonObject> {
-        val parsed = runCatching { YamlIo.parse(_yaml.value) as? JsonObject }
+    fun planApply(onResult: (Result<JsonObject>) -> Unit) {
+        val text = _yaml.value
+        val current = _object.value
+        _busy.value = true
+        viewModelScope.launch {
+            val plan = withContext(Dispatchers.Default) { planFor(text, current) }
+            _busy.value = false
+            onResult(plan)
+        }
+    }
+
+    private fun planFor(text: String, current: JsonObject?): Result<JsonObject> {
+        val parsed = runCatching { YamlIo.parse(text) as? JsonObject }
             .getOrElse { return Result.failure(it) }
         if (parsed == null) return Result.failure(IllegalArgumentException("The YAML could not be parsed"))
-        val current = _object.value
         val kind = parsed.str("kind").orEmpty()
         val name = parsed.str("metadata/name").orEmpty()
         val expectedKind = current?.str("kind").orEmpty()
@@ -347,11 +439,18 @@ class ObjectDetailViewModel(
         val session = app.session ?: return
         _busy.value = true
         viewModelScope.launch {
-            runCatching { app.repository.replace(session, parsed) }
-                .onSuccess { body ->
+            runCatching {
+                val body = app.repository.replace(session, parsed)
+                body to withContext(Dispatchers.Default) { runCatching { YamlIo.toYaml(body) }.getOrNull() }
+            }
+                .onSuccess { (body, text) ->
                     _busy.value = false
+                    yamlJob?.cancel()
+                    _yamlLoading.value = false
                     _object.value = body
-                    _yaml.value = runCatching { YamlIo.toYaml(body) }.getOrDefault(_yaml.value)
+                    // A reply that cannot be rendered leaves the applied text in the pane.
+                    text?.let { _yaml.value = it }
+                    yamlSource = _object.value
                     _yamlDirty.value = false
                     _yamlEditing.value = false
                     _containers.value = containersOf(body)
@@ -556,13 +655,17 @@ class ObjectDetailViewModel(
 
     /* --------------------------------------------------------------------------------------- */
 
-    /** Loads whichever extra tabs this kind offers, each with its own error surface. */
-    fun loadTab(tab: DetailTab) {
+    /**
+     * Loads the data behind [tab], each with its own error surface. A tab keeps what it loaded
+     * until [force] is set, which is how Refresh reaches the pane the user is looking at.
+     */
+    fun loadTab(tab: DetailTab, force: Boolean = false) {
         when (tab) {
-            DetailTab.PODS -> loadPods()
-            DetailTab.REPLICASETS -> loadReplicaSets()
-            DetailTab.JOBS -> loadJobs()
-            else -> Unit
+            DetailTab.EVENTS -> loadEvents(force)
+            DetailTab.PODS -> loadPods(force)
+            DetailTab.REPLICASETS -> loadReplicaSets(force)
+            DetailTab.JOBS -> loadJobs(force)
+            DetailTab.SUMMARY, DetailTab.YAML, DetailTab.CONTAINERS, DetailTab.CONTROLLER -> Unit
         }
     }
 
@@ -573,12 +676,13 @@ class ObjectDetailViewModel(
     fun loadPods(force: Boolean = false) {
         if (!hasPodsTab) return
         val session = app.session ?: return
-        if (_pods.value.isNotEmpty() && !force) return
+        val resource = resource ?: return
+        if (!force && (podsJob?.isActive == true || _pods.value.isNotEmpty())) return
+        podsJob?.cancel()
         _podsLoading.value = true
         _podsError.value = null
-        viewModelScope.launch {
-            val resource = resource ?: return@launch
-            runCatching {
+        podsJob = viewModelScope.launch {
+            runCatchingCancellable {
                 if (resource.kind == "Node") podsOnNode(session) else resolveWorkloadPods(
                     app,
                     resource.kind,
@@ -586,14 +690,9 @@ class ObjectDetailViewModel(
                     namespace,
                 )
             }
-                .onSuccess {
-                    _pods.value = it.map(::podInfo)
-                    _podsLoading.value = false
-                }
-                .onFailure {
-                    _podsError.value = it.toUiError()
-                    _podsLoading.value = false
-                }
+                .onSuccess { _pods.value = it.map(::podInfo) }
+                .onFailure { _podsError.value = it.toUiError() }
+            _podsLoading.value = false
         }
     }
 
@@ -612,70 +711,66 @@ class ObjectDetailViewModel(
     }
 
     /**
-     * The Deployment's ReplicaSets, newest revision first. Reuses the same fetch the rollout-undo
-     * picker needs, so the two views can never show different revisions.
+     * The Deployment's ReplicaSets, newest revision first. One request fills both the ReplicaSets
+     * tab and the rollout-undo picker, so the two can never show different revisions and neither
+     * costs anything until it is opened.
      */
     fun loadReplicaSets(force: Boolean = false) {
         if (!hasReplicaSetsTab) return
         val session = app.session ?: return
-        if (_replicaSets.value.isNotEmpty() && !force) return
         val deployment = _object.value ?: return
+        if (!force && (replicaSetsJob?.isActive == true || _replicaSets.value.isNotEmpty())) return
+        replicaSetsJob?.cancel()
         _replicaSetsLoading.value = true
         _replicaSetsError.value = null
-        viewModelScope.launch {
-            val replicaSets = app.catalog.forResource("replicasets", "apps")
-            val rows = runCatching {
-                val selector = selectorOf(deployment)
-                    ?: return@runCatching emptyList<ReplicaSetRow>()
-                val currentRevision = deployment.annotation(REVISION_ANNOTATION)?.toLongOrNull()
-                val list = app.repository.list(
-                    session,
-                    replicaSets ?: return@runCatching emptyList<ReplicaSetRow>(),
-                    namespace,
-                    labelSelector = selector,
-                    limit = 200,
-                )
-                list.items.mapNotNull { rs ->
-                    val revision = rs.annotation(REVISION_ANNOTATION)?.toLongOrNull()
-                        ?: return@mapNotNull null
-                    ReplicaSetRow(
-                        revision = revision,
-                        name = rs.resourceName(),
-                        desired = rs.long("spec/replicas")?.toInt() ?: 0,
-                        current = rs.long("status/replicas")?.toInt() ?: 0,
-                        ready = rs.long("status/readyReplicas")?.toInt() ?: 0,
-                        image = rs.arrayAt("spec/template/spec/containers")
-                            ?.firstOrNull()
-                            ?.let { (it as? JsonObject)?.str("image") },
-                        age = humanAge(rs.str("metadata/creationTimestamp")),
-                        // The API server stamps the live revision on the Deployment itself, so the
-                        // highlight follows the real rollout rather than whichever RS is newest.
-                        currentRevision = currentRevision != null && revision == currentRevision,
-                    )
-                }.sortedByDescending { it.revision }
-            }.getOrElse {
-                _replicaSetsError.value = it.toUiError()
-                emptyList()
-            }
+        replicaSetsJob = viewModelScope.launch {
+            val rows = runCatchingCancellable { replicaSetsOf(session, deployment) }
+                .getOrElse {
+                    _replicaSetsError.value = it.toUiError()
+                    emptyList()
+                }
             _replicaSets.value = rows
+            _revisions.value = rows.map { RevisionOption(it.revision, it.name, it.age) }
             _replicaSetsLoading.value = false
         }
+    }
+
+    private suspend fun replicaSetsOf(session: ClusterSession, deployment: JsonObject): List<ReplicaSetRow> {
+        val replicaSets = app.catalog.forResource("replicasets", "apps") ?: return emptyList()
+        val selector = selectorOf(deployment) ?: return emptyList()
+        val currentRevision = deployment.annotation(REVISION_ANNOTATION)?.toLongOrNull()
+        val list = app.repository.list(session, replicaSets, namespace, labelSelector = selector, limit = 200)
+        return list.items.mapNotNull { rs ->
+            val revision = rs.annotation(REVISION_ANNOTATION)?.toLongOrNull()
+                ?: return@mapNotNull null
+            ReplicaSetRow(
+                revision = revision,
+                name = rs.resourceName(),
+                desired = rs.long("spec/replicas")?.toInt() ?: 0,
+                current = rs.long("status/replicas")?.toInt() ?: 0,
+                ready = rs.long("status/readyReplicas")?.toInt() ?: 0,
+                image = rs.arrayAt("spec/template/spec/containers")
+                    ?.firstOrNull()
+                    ?.let { (it as? JsonObject)?.str("image") },
+                age = humanAge(rs.str("metadata/creationTimestamp")),
+                // The API server stamps the live revision on the Deployment itself, so the
+                // highlight follows the real rollout rather than whichever RS is newest.
+                currentRevision = currentRevision != null && revision == currentRevision,
+            )
+        }.sortedByDescending { it.revision }
     }
 
     /** The Jobs a CronJob owns, newest first. */
     fun loadJobs(force: Boolean = false) {
         if (!hasJobsTab) return
         val session = app.session ?: return
-        if (_jobs.value.isNotEmpty() && !force) return
+        val jobsResource = app.catalog.forResource("jobs", "batch") ?: return
+        if (!force && (jobsJob?.isActive == true || _jobs.value.isNotEmpty())) return
+        jobsJob?.cancel()
         _jobsLoading.value = true
         _jobsError.value = null
-        viewModelScope.launch {
-            val jobsResource = app.catalog.forResource("jobs", "batch")
-            if (jobsResource == null) {
-                _jobsLoading.value = false
-                return@launch
-            }
-            runCatching {
+        jobsJob = viewModelScope.launch {
+            runCatchingCancellable {
                 val uid = _object.value?.str("metadata/uid")
                 app.repository.list(session, jobsResource, namespace, limit = 500).items
                     .filter { ownedBy(it, objectName, "CronJob", uid) }
@@ -692,36 +787,10 @@ class ObjectDetailViewModel(
                     }
                     .sortedByDescending { it.name }
             }
-                .onSuccess {
-                    _jobs.value = it
-                    _jobsLoading.value = false
-                }
-                .onFailure {
-                    _jobsError.value = it.toUiError()
-                    _jobsLoading.value = false
-                }
+                .onSuccess { _jobs.value = it }
+                .onFailure { _jobsError.value = it.toUiError() }
+            _jobsLoading.value = false
         }
-    }
-
-    /** ReplicaSet history for the undo picker, newest first. */
-    private suspend fun loadRevisions() {
-        val session = app.session ?: return
-        val resource = resource ?: return
-        val deployment = _object.value ?: return
-        val replicaSets = app.catalog.forResource("replicasets", "apps") ?: return
-        val selector = selectorOf(deployment) ?: return
-        val list = runCatching {
-            app.repository.list(session, replicaSets, namespace, labelSelector = selector, limit = 200)
-        }.getOrNull() ?: return
-        _revisions.value = list.items.mapNotNull { rs ->
-            val revision = rs.annotation(REVISION_ANNOTATION)?.toLongOrNull()
-                ?: return@mapNotNull null
-            RevisionOption(
-                revision = revision,
-                replicaSet = rs.resourceName(),
-                age = humanAge(rs.str("metadata/creationTimestamp")),
-            )
-        }.sortedByDescending { it.revision }
     }
 
     private fun containersOf(body: JsonObject): List<ContainerInfo> {
@@ -880,7 +949,7 @@ class ObjectDetailViewModel(
             "CronJob" -> {
                 put(R.string.label_schedule, body.str("spec/schedule"))
                 put(R.string.label_concurrency_policy, body.str("spec/concurrencyPolicy"))
-                putBool(R.string.label_suspend, body["spec/suspend"].toString() == "true")
+                putBool(R.string.label_suspend, body.bool("spec/suspend") == true)
                 putLong(R.string.label_completion, body.long("spec/jobTemplate/spec/completions"))
                 putLong(R.string.label_parallelism, body.long("spec/jobTemplate/spec/parallelism"))
             }
@@ -916,9 +985,8 @@ class ObjectDetailViewModel(
         if (isFlux) {
             putBool(R.string.label_suspend, suspendState())
             put(R.string.label_interval, body.str("spec/interval"))
-            body["spec/prune"]?.let { prune ->
-                putBool(R.string.label_prune, prune.toString() == "true")
-            }
+            // Only a Kustomization has the field; the row is left out for the other Flux kinds.
+            body.bool("spec/prune")?.let { putBool(R.string.label_prune, it) }
             put(R.string.label_target_namespace, body.str("spec/targetNamespace"))
         }
 
@@ -964,14 +1032,12 @@ class ObjectDetailViewModel(
         val podName = body.resourceName()
         val podNamespace = body.resourceNamespace() ?: namespace
         if (podName.isBlank() || podNamespace.isNullOrBlank()) return null
-        return try {
-            val all = Metrics.podMetrics(session.connection, app.catalog)
-            _usageError.value = null
-            all["$podNamespace/$podName"]
-        } catch (error: Throwable) {
-            _usageError.value = error.toUiError()
-            null
+        return runCatchingCancellable {
+            Metrics.podMetric(session.connection, app.catalog, namespace = podNamespace, name = podName)
         }
+            .onSuccess { _usageError.value = null }
+            .onFailure { _usageError.value = it.toUiError() }
+            .getOrNull()
     }
 
     /** `status.allocatable` of a Node, read from the object itself (no extra API call). */

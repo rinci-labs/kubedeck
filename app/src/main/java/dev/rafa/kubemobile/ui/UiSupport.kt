@@ -13,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.core.content.getSystemService
 import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.config.AuthKind
@@ -52,13 +53,18 @@ val AuthKind.shortLabel: String
     }
 
 /**
- * Scrollable space reserved after the last list row.
+ * Scrollable space after the last list row, so it does not end flush against the bottom edge.
  *
- * The bottom bar floats over the content, so a list needs enough tail padding that its final row
- * can be scrolled clear of the bar rather than ending flush against it — and at a large system font
- * scale the rows are taller, which is why this is deliberately generous rather than exact.
+ * Nothing floats over the content: the root `Scaffold` already reserves the bottom bar's height and
+ * full-window screens reserve the system navigation inset, so this is breathing room only.
  */
-val ListBottomPadding = androidx.compose.ui.unit.Dp(120f)
+val ListBottomPadding = androidx.compose.ui.unit.Dp(24f)
+
+/**
+ * The list tail on a screen with a floating action button: the button's 56 dp, its 16 dp margin and
+ * the usual tail, so the last row's trailing controls can be scrolled out from under it.
+ */
+val ListBottomPaddingWithFab = androidx.compose.ui.unit.Dp(96f)
 
 /* -------------------------------------------------------------------------------------------- */
 /* Spacing scale                                                                                 */
@@ -86,14 +92,18 @@ object Spacing {
     val CardPadding = androidx.compose.ui.unit.Dp(16f)
 
     /**
-     * Between a top app bar (or a header strip) and the first block of content.
-     *
-     * This is the one vertical rhythm every screen opens with. It used to be 8 on Browse, 24 on
-     * the resource list and 18 on Helm, so the first row of each screen sat at a different height.
+     * Above a block that opens a new group inside the content: a section header, a titled grid, the
+     * text under an empty state's icon. Not the gap under the top bar, which is [TopBarToContent].
      */
     val ContentInset = androidx.compose.ui.unit.Dp(16f)
 
-    /** Between a top app bar (or a header strip) and the first block of content. */
+    /**
+     * Between a top app bar (or a header strip) and the first block of content.
+     *
+     * This is the one vertical rhythm every screen opens with, so the first row of each screen sits
+     * at the same height. A first block that brings its own top padding (a [cardGutter] row, a
+     * section header) counts that padding towards these 8 dp.
+     */
     val TopBarToContent = androidx.compose.ui.unit.Dp(8f)
 
     /** Between two stacked sections of a screen. */
@@ -167,6 +177,19 @@ const val NO_NAMESPACE = "_none_"
 
 /** Sentinel route argument for "the whole cluster", used by list routes. */
 const val ALL_NAMESPACES = "_all_"
+
+/**
+ * How a namespace choice is shown. Both "nothing chosen" and the [ALL_NAMESPACES] sentinel mean the
+ * whole cluster, and the sentinel itself must never reach the screen.
+ */
+@Composable
+@ReadOnlyComposable
+fun namespaceLabel(namespace: String?): String =
+    if (namespace == null || namespace == ALL_NAMESPACES) {
+        stringResource(R.string.label_all_namespaces)
+    } else {
+        namespace
+    }
 
 fun ApiResource.routeKey(): String =
     listOf(group, version, name, kind).joinToString(RESOURCE_KEY_SEPARATOR)
@@ -336,8 +359,11 @@ fun toneColors(tone: ResourceHealth.Tone): ToneColors {
             ToneColors(Color(0xFFD8EDE0), Color(0xFF2F6B4F))
         }
 
+        // Opaque in dark: an 8 % wash of a near-black grey is the card colour again, which left
+        // neutral chips and tiles as bare text. This fill is 1.33:1 against a card (the mint and
+        // amber washes are about 1.2:1) and the label is 5.3:1 on it.
         ResourceHealth.Tone.NEUTRAL -> if (dark) {
-            ToneColors(Color(0x141E211E), Color(0xFF9AA09A))
+            ToneColors(Color(0xFF282C28), Color(0xFF9AA09A))
         } else {
             ToneColors(Color(0xFFECEEE9), Color(0xFF59625D))
         }

@@ -11,6 +11,7 @@ import dev.rafa.kubemobile.config.KubeconfigParser
 import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.cloud.Cloud
 import dev.rafa.kubemobile.k8s.cloud.CloudTokens
+import dev.rafa.kubemobile.k8s.cloud.ManagedCluster
 import dev.rafa.kubemobile.ui.AppViewModel
 import dev.rafa.kubemobile.ui.UiError
 import dev.rafa.kubemobile.ui.hostPort
@@ -84,7 +85,15 @@ class ClustersViewModel(
     fun importText(text: String, label: String?) {
         _import.value = ImportState.Parsing
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { KubeconfigParser.parse(text) }
+            // The parser's own error quotes the line it stopped at, and in a kubeconfig that line
+            // can be a token or a key. It is neither shown nor allowed to reach the crash log.
+            val result = runCatchingCancellable { withContext(Dispatchers.IO) { KubeconfigParser.parse(text) } }
+                .getOrElse {
+                    _import.value = ImportState.Error(
+                        failure(application.getString(dev.rafa.kubemobile.R.string.clusters_import_failed)),
+                    )
+                    return@launch
+                }
             _import.value = if (result.profiles.isEmpty()) {
                 ImportState.Ready(emptyList(), result.warnings)
             } else {
@@ -296,24 +305,32 @@ class ClustersViewModel(
         }
 
     /**
-     * Puts [entered] on [profile], and on the others still waiting when [alsoOthers] is set. The
-     * credential is tried against the provider first, so a mistyped key is caught in the form
-     * where it can be corrected, not later as a failed connection.
+     * Puts [entered] on [profile], and on the others still waiting when [alsoOthers] is set.
+     *
+     * Each cluster is first looked up at the provider ([Cloud.adopt]): the credential is only
+     * stored on one the provider lists at that address, which also catches a mistyped key in the
+     * form where it can be corrected. Another waiting cluster the credential cannot see is left
+     * waiting; the one that was tapped failing the check is the error shown.
      */
     fun saveCloudCredential(profile: ClusterProfile, entered: CloudAuth, alsoOthers: Boolean, onDone: (Int) -> Unit) {
-        val known = profile.cloud ?: return
-        if (_credential.value.busy) return
+        if (profile.cloud == null || _credential.value.busy) return
         _credential.value = CredentialSave(busy = true)
         viewModelScope.launch {
             runCatchingCancellable {
-                val bound = known.withSecretOf(entered)
-                withContext(Dispatchers.IO) { Cloud.backend(bound.provider).token(bound, CloudTokens.http) }
-                val targets = listOf(profile) + if (alsoOthers) waitingForSameCredential(profile) else emptyList()
-                targets.forEach { target ->
-                    val auth = target.cloud ?: return@forEach
-                    app.update(target.copy(cloud = auth.withSecretOf(entered)))
+                val others = if (alsoOthers) waitingForSameCredential(profile) else emptyList()
+                val adopted = withContext(Dispatchers.IO) {
+                    val backend = Cloud.backend(entered.provider)
+                    // One listing per scope: two clusters in the same region or project share it.
+                    val listings = HashMap<CloudAuth, List<ManagedCluster>>()
+                    fun adopt(target: ClusterProfile): ClusterProfile {
+                        val scope = target.cloud!!.withSecretOf(entered).copy(clusterId = "", clusterName = "")
+                        val visible = listings.getOrPut(scope) { backend.clusters(scope, CloudTokens.http) }
+                        return Cloud.adopt(target, visible, CloudTokens.http, backend)
+                    }
+                    listOf(adopt(profile)) + others.mapNotNull { runCatchingCancellable { adopt(it) }.getOrNull() }
                 }
-                targets.size
+                adopted.forEach { app.update(it) }
+                adopted.size
             }.onSuccess { count ->
                 _credential.value = CredentialSave()
                 onDone(count)

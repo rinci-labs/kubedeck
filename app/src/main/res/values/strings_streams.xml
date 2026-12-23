@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shell: follows the "no shell in this image" hint when the server gave a reason. -->
+    <string name="terminal_server_said" formatted="false">The API server said: %1$s</string>
+</resources>

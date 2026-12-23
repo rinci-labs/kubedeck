@@ -2,12 +2,14 @@ package dev.rafa.kubemobile.ops
 
 import dev.rafa.kubemobile.data.ClusterSession
 import dev.rafa.kubemobile.data.KubeRepository
+import dev.rafa.kubemobile.data.runCatchingCancellable
 import dev.rafa.kubemobile.k8s.KubeConnection
 import dev.rafa.kubemobile.k8s.arrayAt
 import dev.rafa.kubemobile.k8s.bool
 import dev.rafa.kubemobile.k8s.long
 import dev.rafa.kubemobile.k8s.objAt
 import dev.rafa.kubemobile.k8s.str
+import dev.rafa.kubemobile.k8s.stringMap
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -28,6 +30,9 @@ object GitOps {
      * `withSource` additionally annotates the source object the workload references (`flux` does
      * the same for `--with-source`). The referenced kind and name come from the reconciled object's
      * own `spec.sourceRef`/`spec.chartRef`, never from the reconciled resource's plural.
+     *
+     * Every Flux kind is a custom resource, and the API server does not accept a strategic merge
+     * patch for those; a JSON merge patch sets the same annotation.
      */
     suspend fun reconcile(
         connection: KubeConnection,
@@ -38,13 +43,13 @@ object GitOps {
     ) {
         val requestAt = java.time.Instant.now().toString()
         val body = reconcileAnnotation(requestAt)
-        connection.patch("${resource.basePath(namespace)}/$name", body, KubeConnection.STRATEGIC_MERGE_PATCH)
+        connection.patch("${resource.basePath(namespace)}/$name", body, KubeConnection.MERGE_PATCH)
         if (!withSource) return
 
         // `--with-source` only makes sense for the Flux kinds that point at a source object.
         if (resource.group != "kustomize.toolkit.fluxcd.io" && resource.group != "helm.toolkit.fluxcd.io") return
         val target = sourceTarget(connection, resource, name, namespace) ?: return
-        connection.patch(target, body, KubeConnection.STRATEGIC_MERGE_PATCH)
+        connection.patch(target, body, KubeConnection.MERGE_PATCH)
     }
 
     /**
@@ -79,7 +84,7 @@ object GitOps {
         name: String,
         namespace: String,
     ): String? {
-        val object_ = runCatching {
+        val object_ = runCatchingCancellable {
             connection.get("${resource.basePath(namespace)}/$name") as? JsonObject
         }.getOrNull() ?: return null
 
@@ -103,12 +108,17 @@ object GitOps {
      * Flux ships these kinds under `v1beta2` on older releases and `v1` on current ones.
      */
     private suspend fun sourceApiVersion(connection: KubeConnection): String? {
-        val group = runCatching { connection.get("/apis/source.toolkit.fluxcd.io") as? JsonObject }.getOrNull()
+        val group = runCatchingCancellable {
+            connection.get("/apis/source.toolkit.fluxcd.io") as? JsonObject
+        }.getOrNull()
         return group?.objAt("preferredVersion")?.str("version")
             ?: group?.arrayAt("versions")?.firstOrNull()?.let { (it as? JsonObject)?.str("version") }
     }
 
-    /** Flux suspend/resume is a boolean toggle on `spec.suspend`. */
+    /**
+     * Flux suspend/resume is a boolean toggle on `spec.suspend`, sent as a JSON merge patch because
+     * a custom resource takes no strategic merge patch.
+     */
     suspend fun setSuspended(
         connection: KubeConnection,
         resource: dev.rafa.kubemobile.k8s.ApiResource,
@@ -119,7 +129,7 @@ object GitOps {
         val body = buildJsonObject {
             put("spec", buildJsonObject { put("suspend", JsonPrimitive(suspended)) })
         }
-        connection.patch("${resource.basePath(namespace)}/$name", body, KubeConnection.STRATEGIC_MERGE_PATCH)
+        connection.patch("${resource.basePath(namespace)}/$name", body, KubeConnection.MERGE_PATCH)
     }
 
     /* -------------------------------------- Argo CD ----------------------------------- */
@@ -242,10 +252,11 @@ object GitOps {
     ): String {
         val deployment = repository.get(session, resource, name, namespace)
         val replicasets = session.catalog.forResource("replicasets", "apps") ?: error("ReplicaSets unavailable")
-        val labelSelector = deployment.objAt("spec/selector/matchLabels")
-            ?.entries?.joinToString(",") { (key, value) -> "$key=$value" }
-            ?: "app=$name"
-            ?: error("Rollout undo needs a matching ReplicaSet")
+        // Each value is read as text. Printed as the JSON element it is, it keeps its quotes, and
+        // `app="web"` is not a label selector: a label value starts and ends with a letter or digit.
+        val labelSelector = deployment.stringMap("spec/selector/matchLabels")
+            .entries.joinToString(",") { (key, value) -> "$key=$value" }
+            .ifEmpty { "app=$name" }
         val list = repository.list(session, replicasets, namespace, labelSelector = labelSelector, limit = 200)
         val revisions = list.items.mapNotNull { rs ->
             val revision = rs.objAt("metadata/annotations")

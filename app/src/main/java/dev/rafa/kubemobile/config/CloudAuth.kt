@@ -45,8 +45,6 @@ data class CloudAuth(
     val clientSecret: String? = null,
     /** Azure: the subscription to list clusters in. */
     val subscriptionId: String? = null,
-    /** Azure: the application id of the cluster's Entra ID server; [AKS_SERVER_ID] for managed Entra ID. */
-    val serverId: String? = null,
 ) {
     /** What still has to be entered before a token can be asked for, in the words the form uses. */
     val missing: List<String>
@@ -92,8 +90,17 @@ data class CloudAuth(
         region = region.ifBlank { other.region },
     )
 
+    /** Never the secrets: one careless interpolation into a message would put them in a crash log. */
+    override fun toString(): String =
+        "CloudAuth(${provider.shortLabel}, cluster=${clusterId.ifBlank { clusterName }}, hasSecret=$hasSecret)"
+
     companion object {
-        /** The Entra ID server application every AKS cluster with managed Entra ID trusts. */
+        /**
+         * The Entra ID server application every AKS cluster with managed Entra ID trusts. It is
+         * the only audience a token is ever asked for: a kubeconfig's own `--server-id` is not
+         * used, because whoever wrote the file could name any Azure API there and have a token
+         * for it sent to the file's `server`.
+         */
         const val AKS_SERVER_ID = "6dae42f8-4368-4678-94ff-3960e28e3630"
     }
 }
@@ -140,11 +147,10 @@ object ExecPlugins {
         return labels.getOrNull(at - 1)?.takeIf { at >= 2 && labels.drop(at + 1).firstOrNull() == "amazonaws" }
     }
 
-    /** `kubelogin get-token --server-id S --tenant-id T --client-id C --login …` */
+    /** `kubelogin get-token --server-id S --tenant-id T --client-id C --login …`; only the tenant is taken. */
     private fun azure(args: List<String>): CloudAuth = CloudAuth(
         CloudProvider.AZURE,
         tenantId = flag(args, "--tenant-id") ?: flag(args, "-t"),
-        serverId = flag(args, "--server-id") ?: CloudAuth.AKS_SERVER_ID,
     )
 
     /** The value of `--name value` or `--name=value`. */

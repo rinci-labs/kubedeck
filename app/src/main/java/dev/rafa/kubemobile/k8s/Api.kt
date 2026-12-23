@@ -1,5 +1,11 @@
 package dev.rafa.kubemobile.k8s
 
+import dev.rafa.kubemobile.data.runCatchingCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
@@ -131,14 +137,29 @@ object Discovery {
         return byKey.values.toList()
     }
 
-    /** Fetches `/api`, `/apis` and every served group version's resource list. */
-    suspend fun load(connection: KubeConnection): ApiCatalog {
-        val core = connection.get("/api") as? JsonObject
-        val groupsRoot = connection.get("/apis") as? JsonObject
+    /**
+     * How many resource lists are requested at once. A cluster with many CRDs serves dozens of
+     * group versions; one at a time that is seconds before the first screen, all at once it is a
+     * burst the API server may throttle.
+     */
+    private const val PARALLEL_REQUESTS = 8
+
+    /** One served API version. The core group has an empty name and lives under `/api`. */
+    private data class GroupVersion(val group: String, val version: String) {
+        val path: String get() = if (group.isEmpty()) "/api/$version" else "/apis/$group/$version"
+    }
+
+    /**
+     * Fetches `/api`, `/apis` and every served group version's resource list. The two roots are
+     * requested together and the resource lists [PARALLEL_REQUESTS] at a time.
+     */
+    suspend fun load(connection: KubeConnection): ApiCatalog = coroutineScope {
+        val coreRequest = async { connection.get("/api") as? JsonObject }
+        val groupsRequest = async { connection.get("/apis") as? JsonObject }
+        val core = coreRequest.await()
+        val groupsRoot = groupsRequest.await()
 
         val coreVersions = core?.arrayAt("versions")?.mapNotNull { it.toString().trim('"') }.orEmpty()
-
-        data class GroupVersion(val group: String, val version: String)
 
         val groupVersions = mutableListOf<GroupVersion>()
         val groups = mutableListOf<ApiGroup>()
@@ -158,28 +179,31 @@ object Discovery {
             }
         }
 
-        val resources = mutableListOf<ApiResource>()
+        // Core group (v1) is served under /api/v1 and carries all the built-in primitives. It goes
+        // first and the groups follow as `/apis` lists them. The answers arrive in any order but are
+        // joined in this one: `dedupe` keeps the first of two equally ranked entries, so the order
+        // decides the catalog.
+        val served = coreVersions.map { GroupVersion(group = "", version = it) } + groupVersions
+        val gate = Semaphore(PARALLEL_REQUESTS)
+        val resources = served
+            .map { groupVersion -> async { gate.withPermit { resourcesOf(connection, groupVersion) } } }
+            .awaitAll()
+            .flatten()
 
-        // Core group (v1) is served under /api/v1 and carries all the built-in primitives.
-        coreVersions.forEach { version ->
-            runCatching {
-                val body = connection.get("/api/$version") as? JsonObject ?: return@runCatching
-                parseResources(body, group = "", version = version)?.let { resources += it }
-            }
-        }
-
-        // Each group version is attempted independently: a version that 404s, is forbidden or
-        // fails to parse simply contributes nothing rather than breaking the whole snapshot.
-        groupVersions.forEach { gv ->
-            runCatching {
-                val body = connection.get("/apis/${gv.group}/${gv.version}") as? JsonObject
-                    ?: return@runCatching
-                parseResources(body, group = gv.group, version = gv.version)?.let { resources += it }
-            }
-        }
-
-        return ApiCatalog(coreVersions, groups, dedupe(resources))
+        ApiCatalog(coreVersions, groups, dedupe(resources))
     }
+
+    /**
+     * The resources of one group version. Each is attempted independently: a version that 404s, is
+     * forbidden or fails to parse simply contributes nothing rather than breaking the whole
+     * snapshot. Cancellation is not such a failure and is passed on, or an abandoned discovery
+     * would come back as a catalog with holes in it.
+     */
+    private suspend fun resourcesOf(connection: KubeConnection, served: GroupVersion): List<ApiResource> =
+        runCatchingCancellable {
+            (connection.get(served.path) as? JsonObject)
+                ?.let { parseResources(it, group = served.group, version = served.version) }
+        }.getOrNull().orEmpty()
 
     private fun parseResources(body: JsonObject, group: String, version: String): List<ApiResource>? {
         val list = body.arrayAt("resources") ?: return null

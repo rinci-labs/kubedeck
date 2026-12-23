@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import dev.rafa.kubemobile.R
 import dev.rafa.kubemobile.config.CloudAuth
 import dev.rafa.kubemobile.config.CloudProvider
@@ -142,7 +143,7 @@ fun CloudClustersDialog(
     var draft by remember(provider) { mutableStateOf(CloudAuth(provider)) }
     val found = state.found
 
-    FullScreenForm(title = stringResource(R.string.cloud_add_title), onDismiss = onDismiss) {
+    FullScreenForm(title = stringResource(R.string.cloud_add_title), secure = true, onDismiss = onDismiss) {
         if (found == null) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
@@ -268,11 +269,14 @@ fun CloudCredentialDialog(
     onDismiss: () -> Unit,
 ) {
     val known = profile.cloud ?: return
-    var draft by remember(profile.id) { mutableStateOf(known) }
+    // Starts without the stored secret: updating a credential means typing the new one, and what
+    // is already stored has no reason to be put back on a screen.
+    var draft by remember(profile.id) { mutableStateOf(known.withSecretOf(CloudAuth(known.provider))) }
     var alsoOthers by rememberSaveable(profile.id) { mutableStateOf(true) }
 
     FullScreenForm(
         title = stringResource(R.string.cloud_credential_title, known.provider.label),
+        secure = true,
         onDismiss = onDismiss,
     ) {
         SecondaryText(stringResource(R.string.cloud_credential_body, profile.name, known.provider.tool), maxLines = Int.MAX_VALUE)
@@ -477,16 +481,26 @@ private fun BusyButton(label: String, busy: Boolean, enabled: Boolean, onClick: 
     }
 }
 
-/** A full-window form with a close button, scrolling above the keyboard. */
+/**
+ * A full-window form with a close button, scrolling above the keyboard. A [secure] form holds a
+ * credential while it is typed, so it is kept out of screenshots, screen recordings and Recents.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FullScreenForm(
     title: String,
     onDismiss: () -> Unit,
+    secure: Boolean = false,
     actions: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            securePolicy = if (secure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+        ),
+    ) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
             Scaffold(
                 topBar = {

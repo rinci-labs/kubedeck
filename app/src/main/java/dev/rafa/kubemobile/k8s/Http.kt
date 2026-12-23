@@ -2,11 +2,15 @@ package dev.rafa.kubemobile.k8s
 
 import dev.rafa.kubemobile.config.ClusterProfile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
 import okhttp3.Credentials
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
@@ -19,6 +23,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ConnectionPool
+import okio.BufferedSource
 import java.io.IOException
 import java.net.Proxy
 import java.net.InetSocketAddress
@@ -85,6 +90,10 @@ class KubeConnection(val profile: ClusterProfile, clientFactory: ClientFactory) 
 
     /**
      * Executes a request and returns the decoded JSON body. `JsonNull` for empty (204) responses.
+     *
+     * A GET ends when its coroutine is cancelled, so leaving a screen stops the download it asked
+     * for. Every other method runs to the end regardless: a change abandoned halfway would leave
+     * the caller not knowing whether the server applied it.
      */
     suspend fun execute(
         method: String,
@@ -104,12 +113,40 @@ class KubeConnection(val profile: ClusterProfile, clientFactory: ClientFactory) 
             else -> payload.toRequestBody("application/json".toMediaType())
         }
         builder.method(method, requestBody)
-        val target = if (streaming) streamingClient else client
-        target.newCall(builder.build()).execute().use { response ->
-            val text = response.body.string()
-            if (!response.isSuccessful) throw toException(response.code, response.message, text)
-            if (text.isBlank()) JsonNull else runCatching { KubeJson.parseToJsonElement(text) }
-                .getOrElse { throw KubeApiException(response.code, "Unparsable response", text) }
+        val call = (if (streaming) streamingClient else client).newCall(builder.build())
+        if (method == "GET") executeCancellable(call) else call.execute().use(::decode)
+    }
+
+    /**
+     * Runs [call] on the current thread and cancels it when the coroutine is cancelled, which
+     * closes the socket under a read that is still blocked on it.
+     *
+     * The call goes through `execute()` on purpose. `enqueue()` would hand it to OkHttp's own
+     * threads, where anything but an `IOException` thrown by an interceptor is rethrown with no
+     * one to catch it; here every failure, whatever its type, reaches the caller as it always did.
+     */
+    private suspend fun executeCancellable(call: Call): JsonElement =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(runCatching { call.execute().use(::decode) })
+        }
+
+    /**
+     * Turns a response into its JSON body. A success is parsed straight off the socket, so a large
+     * list is never also held as one string. A failure is read whole: its text is the message.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun decode(response: Response): JsonElement {
+        if (!response.isSuccessful) throw toException(response.code, response.message, response.body.string())
+        val source = response.body.source()
+        if (source.hasOnlyWhitespace()) return JsonNull
+        return try {
+            KubeJson.decodeFromStream(JsonElement.serializer(), source.inputStream())
+        } catch (network: IOException) {
+            // The connection broke mid-body. That is a failed request, not an unreadable answer.
+            throw network
+        } catch (malformed: Exception) {
+            throw KubeApiException(response.code, "Unparsable response", "")
         }
     }
 
@@ -246,10 +283,21 @@ class ClientFactory {
         return client
     }
 
+    /**
+     * Forgets the clients built for one cluster, or for every cluster when no id is given. A call
+     * already in flight finishes on the client it started with.
+     */
     @Synchronized
-    fun invalidate() {
-        cache.clear()
-        streamingCache.clear()
+    fun invalidate(clusterId: String? = null) {
+        if (clusterId == null) {
+            cache.clear()
+            streamingCache.clear()
+            return
+        }
+        // Every cache key starts with the profile id; see `cacheKey`.
+        val prefix = "$clusterId|"
+        cache.keys.removeAll { it.startsWith(prefix) }
+        streamingCache.keys.removeAll { it.startsWith(prefix) }
     }
 
     /** Verifies the presented certificate against `tls-server-name` instead of the URL host. */
@@ -267,3 +315,15 @@ class ClientFactory {
 
 /** Reads a `Response` body as text. */
 fun Response.textOrEmpty(): String = runCatching { body.string() }.getOrDefault("")
+
+/**
+ * Skips leading whitespace and reports whether that was all there is, which is how a 204 and an
+ * empty 200 arrive. Whitespace before a JSON document carries no meaning, so skipping it is safe.
+ */
+private fun BufferedSource.hasOnlyWhitespace(): Boolean {
+    while (!exhausted()) {
+        if (!buffer[0L].toInt().toChar().isWhitespace()) return false
+        skip(1L)
+    }
+    return true
+}

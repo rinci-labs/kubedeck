@@ -4,26 +4,24 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Sync
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,11 +29,8 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -77,7 +72,6 @@ import dev.rafa.kubemobile.ui.components.RowCard
 import dev.rafa.kubemobile.ui.components.SecondaryText
 import dev.rafa.kubemobile.ui.components.SectionErrorCard
 import dev.rafa.kubemobile.ui.components.SectionHeader
-import dev.rafa.kubemobile.ui.components.softFieldColors
 import dev.rafa.kubemobile.ui.navigateToTop
 import dev.rafa.kubemobile.ui.routeKey
 import dev.rafa.kubemobile.ui.screenViewModel
@@ -94,6 +88,7 @@ fun ArgoScreen(
     val sessionState by app.sessionState.collectAsStateWithLifecycle()
     var sheetTarget by remember { mutableStateOf<ArgoRow?>(null) }
     var syncTarget by remember { mutableStateOf<ArgoRow?>(null) }
+    var terminateTarget by remember { mutableStateOf<ArgoRow?>(null) }
 
     LaunchedEffect(sessionState) {
         if (sessionState is SessionState.Ready) vm.start()
@@ -102,7 +97,9 @@ fun ArgoScreen(
     BottomBarScreen(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.argo_title)) },
+                // The three dashboards share one destination, so they share its title; the tab
+                // strip below already says which one is open.
+                title = { Text(stringResource(R.string.label_gitops)) },
                 scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
                 actions = {
                     IconButton(onClick = vm::refresh) {
@@ -244,9 +241,8 @@ fun ArgoScreen(
                     syncTarget = row
                 }
                 SheetRow(stringResource(R.string.action_terminate), Icons.Filled.Stop, destructive = true) {
-                    val target = row
                     sheetTarget = null
-                    vm.terminate(target) { }
+                    terminateTarget = row
                 }
             }
         }
@@ -260,6 +256,17 @@ fun ArgoScreen(
             onSync = { revision, prune, dryRun ->
                 syncTarget = null
                 vm.syncApplication(row, revision, prune, dryRun) { }
+            },
+        )
+    }
+
+    terminateTarget?.let { row ->
+        ArgoTerminateDialog(
+            name = row.name,
+            onDismiss = { terminateTarget = null },
+            onConfirm = {
+                terminateTarget = null
+                vm.terminate(row) { }
             },
         )
     }
@@ -337,16 +344,17 @@ private fun ArgoRowView(row: ArgoRow, onClick: (() -> Unit)?, onMore: () -> Unit
                 }
                 IconButton(onClick = onMore) {
                     Icon(
-                        imageVector = Icons.Filled.Tune,
+                        imageVector = Icons.Filled.MoreVert,
                         contentDescription = stringResource(R.string.action_more),
-                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
             Spacer(Modifier.size(Spacing.ItemGap))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // Wraps: health, sync and auto-sync together are wider than a narrow phone's card.
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
+                verticalArrangement = Arrangement.spacedBy(Spacing.TightGap),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 HealthChip(row.health)
                 row.sync?.takeIf { it.isNotBlank() }?.let { sync ->
@@ -415,59 +423,4 @@ private fun ArgoMissingPanel() {
             }
         }
     }
-}
-
-@Composable
-private fun ArgoSyncDialog(
-    name: String,
-    defaultRevision: String,
-    onDismiss: () -> Unit,
-    onSync: (String?, Boolean, Boolean) -> Unit,
-) {
-    var revision by remember { mutableStateOf("") }
-    var prune by remember { mutableStateOf(false) }
-    var dryRun by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.detail_argo_sync_title, name)) },
-        text = {
-            Column {
-                if (defaultRevision.isNotBlank()) {
-                    SecondaryText(defaultRevision)
-                    Spacer(Modifier.size(Spacing.ItemGap))
-                }
-                OutlinedTextField(
-                    value = revision,
-                    onValueChange = { revision = it },
-                    label = { Text(stringResource(R.string.detail_argo_revision_hint)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    textStyle = androidx.compose.ui.text.TextStyle(
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                        fontSize = 12.sp,
-                    ),
-                    shape = KubeShapes.Field,
-                    colors = softFieldColors(),
-                )
-                Spacer(Modifier.size(Spacing.ItemGap))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.detail_argo_prune), Modifier.weight(1f))
-                    Switch(checked = prune, onCheckedChange = { prune = it })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.detail_argo_dry_run), Modifier.weight(1f))
-                    Switch(checked = dryRun, onCheckedChange = { dryRun = it })
-                }
-            }
-        },
-        confirmButton = {
-            // Sync is the dialog's one forward action, so it gets the filled pill.
-            Button(onClick = { onSync(revision.takeIf { it.isNotBlank() }, prune, dryRun) }) {
-                Text(stringResource(R.string.action_sync))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-        },
-    )
 }

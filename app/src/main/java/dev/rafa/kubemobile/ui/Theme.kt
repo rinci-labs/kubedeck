@@ -30,6 +30,14 @@ private val Ink3 = Color(0xFF161916)
 private val Paper = Color(0xFFF4F5F3)
 private val Dim = Color(0xFF9AA09A)
 private val Line = Color(0xFF1E211E)
+
+/**
+ * The boundary of a control that has no fill to be seen by: Material draws the thumb and border of
+ * a switch that is off, and the frame of outlined buttons and chips, in `outline`. It has to be
+ * told apart from the surface it sits on (4.2:1 on the switch track, 4.9:1 on the canvas), which
+ * the hairline colour is not; hairlines stay on `outlineVariant`.
+ */
+private val Edge = Color(0xFF7A807A)
 private val Signal = Color(0xFF6FBF95)
 private val SignalDim = Color(0xFF15241C)
 private val SignalText = Color(0xFF9FD9B8)
@@ -38,6 +46,9 @@ private val SignalText = Color(0xFF9FD9B8)
 private val PaperBg = Color(0xFFF4F5F3)
 private val PaperRaised = Color(0xFFFBFAF6)
 private val PaperLine = Color(0xFFD4D8D1)
+
+/** Light counterpart of [Edge]: 3.7:1 on the switch track, 4.4:1 on the raised surface. */
+private val PaperEdge = Color(0xFF6F7772)
 private val InkText = Color(0xFF171B19)
 private val DimText = Color(0xFF59625D)
 private val SignalDeep = Color(0xFF2F6B4F)
@@ -65,7 +76,7 @@ private val RinciDark = darkColorScheme(
     surfaceTint = Signal,
     inverseSurface = Paper,
     inverseOnSurface = Ink,
-    outline = Line,
+    outline = Edge,
     outlineVariant = Line,
     scrim = Color(0xCC000000),
     surfaceBright = Ink3,
@@ -101,7 +112,7 @@ private val RinciLight = lightColorScheme(
     surfaceVariant = Color(0xFFE6E9E3),
     onSurfaceVariant = DimText,
     surfaceTint = SignalDeep,
-    outline = PaperLine,
+    outline = PaperEdge,
     outlineVariant = PaperLine,
     surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = PaperRaised,

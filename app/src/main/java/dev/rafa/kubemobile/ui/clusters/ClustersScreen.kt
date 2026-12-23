@@ -89,6 +89,7 @@ import dev.rafa.kubemobile.ops.ResourceHealth
 import dev.rafa.kubemobile.ui.components.IconTile
 import dev.rafa.kubemobile.ui.components.InlineBanner
 import dev.rafa.kubemobile.ui.components.ListGroup
+import dev.rafa.kubemobile.ui.components.LoadingState
 import dev.rafa.kubemobile.ui.components.ListDivider
 import dev.rafa.kubemobile.ui.components.RowCard
 import dev.rafa.kubemobile.ui.components.SectionCard
@@ -109,6 +110,7 @@ import java.util.UUID
 fun ClustersScreen(app: AppViewModel, navController: NavController) {
     val vm = screenViewModel(app) { a, handle -> ClustersViewModel(a, handle) }
     val profiles by vm.profiles.collectAsStateWithLifecycle()
+    val profilesLoaded by app.profilesLoaded.collectAsStateWithLifecycle()
     val activeId by vm.activeId.collectAsStateWithLifecycle()
     val connectState by vm.connect.collectAsStateWithLifecycle()
     val importState by vm.import.collectAsStateWithLifecycle()
@@ -195,7 +197,11 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
         },
     ) { padding ->
         Box(Modifier.padding(padding)) {
-            if (profiles.isEmpty()) {
+            if (!profilesLoaded) {
+                // The stored clusters are decrypted off the main thread and arrive a moment after
+                // the first frame. Until then "no clusters yet" would be a wrong answer.
+                LoadingState()
+            } else if (profiles.isEmpty()) {
                 EmptyState(
                     title = stringResource(R.string.clusters_empty_title),
                     body = stringResource(R.string.clusters_empty_body),
@@ -838,6 +844,7 @@ private fun ManualClusterDialog(
 
     FullScreenForm(
         title = stringResource(R.string.clusters_add_title),
+        secure = true,
         onDismiss = onDismiss,
         actions = {
             TextButton(onClick = { onSave(build()) }, enabled = valid) {

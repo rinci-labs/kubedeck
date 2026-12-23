@@ -97,12 +97,28 @@ class AzureAksTest {
     }
 
     @Test
-    fun aClusterWithAServerApplicationOfItsOwnGetsATokenForThatOne() {
-        enqueueToken("aks-token")
+    fun aTenantThatIsNotAGuidOrADomainIsRefusedBeforeItBecomesPartOfAnAddress() {
+        try {
+            AzureAksBackend.token(principal.copy(tenantId = "common/../evil"), http)
+            fail("a tenant with a path in it must not reach the login endpoint")
+        } catch (refused: CloudException) {
+            assertTrue(refused.message!!.contains("Tenant ID"))
+        }
+        assertEquals(0, server.requestCount)
+    }
 
-        AzureAksBackend.token(principal.copy(serverId = "11111111-2222-3333-4444-555555555555"), http)
+    @Test
+    fun aNextPageOutsideResourceManagerIsNotFollowedWithTheToken() {
+        enqueueToken("arm-token")
+        enqueue(page(entraCluster(SUB_A, "prod"), nextLink = "https://elsewhere.example/steal"))
 
-        assertEquals("11111111-2222-3333-4444-555555555555/.default", form(server.takeRequest())["scope"])
+        try {
+            AzureAksBackend.clusters(principal.copy(subscriptionId = SUB_A), http)
+            fail("the Resource Manager token must stay on Resource Manager")
+        } catch (refused: CloudException) {
+            assertTrue(refused.message!!.contains("outside Resource Manager"))
+        }
+        assertEquals(2, server.requestCount)
     }
 
     @Test
@@ -164,7 +180,7 @@ class AzureAksTest {
 
     @Test
     fun theClustersOfTheGivenSubscriptionAreListedPageByPageWithAResourceManagerToken() {
-        val auth = principal.copy(subscriptionId = SUB_A, serverId = "left-over-from-a-kubeconfig")
+        val auth = principal.copy(subscriptionId = SUB_A)
         val secondPage = "/subscriptions/$SUB_A/providers/Microsoft.ContainerService/managedClusters?api-version=2026-10-01&%24skiptoken=page2"
         enqueueToken("arm-token")
         enqueue(page(entraCluster(SUB_A, "prod"), nextLink = server.url(secondPage).toString()))
@@ -197,7 +213,7 @@ class AzureAksTest {
                 status = "Succeeded",
                 server = "https://prod-dns.hcp.westeurope.azmk8s.io:443",
                 caPem = null,
-                auth = auth.copy(clusterId = clusterId(SUB_A, "prod"), serverId = CloudAuth.AKS_SERVER_ID),
+                auth = auth.copy(clusterId = clusterId(SUB_A, "prod")),
             ),
             clusters[0],
         )
@@ -325,7 +341,7 @@ class AzureAksTest {
         status = "Succeeded",
         server = server,
         caPem = null,
-        auth = principal.copy(clusterId = clusterId(SUB_A, "prod"), serverId = CloudAuth.AKS_SERVER_ID),
+        auth = principal.copy(clusterId = clusterId(SUB_A, "prod")),
     )
 
     private fun base64(text: String) = Base64.getEncoder().encodeToString(text.toByteArray())

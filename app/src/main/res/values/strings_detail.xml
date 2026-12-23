@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shared scale dialog. -->
+    <plurals name="dialog_scale_current">
+        <item quantity="one">Currently %1$d replica</item>
+        <item quantity="other">Currently %1$d replicas</item>
+    </plurals>
+
+    <!-- Object detail: stopping a running Argo CD operation asks first. -->
+    <string name="detail_terminate_title">Terminate the running operation?</string>
+    <string name="detail_terminate_body" formatted="false">Stop the operation that is running for %1$s?</string>
+
+    <!-- Object detail: label and annotation values are clamped until tapped. -->
+    <string name="detail_value_expand">Show the whole value</string>
+    <string name="detail_value_collapse">Show less</string>
+</resources>

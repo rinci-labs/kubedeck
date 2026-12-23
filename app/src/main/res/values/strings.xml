@@ -63,7 +63,6 @@
     <string name="state_no_cluster_body">Connect to a cluster from the Clusters tab to browse its resources.</string>
     <string name="state_go_to_clusters">Go to clusters</string>
     <string name="state_no_matches">No matches</string>
-    <string name="state_loading_more">Loading more…</string>
     <string name="state_session_closed">Session closed</string>
     <string name="state_apply_failed">Apply failed</string>
     <string name="state_unsupported">Not supported by this API</string>
@@ -121,7 +120,6 @@
     <string name="label_api_version">API version</string>
     <string name="label_tail">Tail lines</string>
     <string name="label_timestamps">Timestamps</string>
-    <string name="label_time">Time</string>
     <string name="label_follow">Follow</string>
     <string name="label_previous">Previous container</string>
     <string name="label_shell">Shell</string>
@@ -140,7 +138,6 @@
     <string name="label_interval">Interval</string>
     <string name="label_url">URL</string>
     <string name="label_suspended">Suspended</string>
-    <string name="label_involved_object">Involved object</string>
     <string name="label_count" formatted="false">%1$d items</string>
     <string name="label_cluster_info">Cluster</string>
     <string name="label_tls">TLS verification</string>
@@ -230,23 +227,20 @@
     <string name="browse_settings_body">Cluster, TLS and discovery options</string>
     <string name="browse_helm">Helm releases</string>
     <string name="browse_helm_body">Releases, values, manifests and history</string>
-    <string name="browse_namespaced">namespaced</string>
-    <string name="browse_cluster_scoped">cluster</string>
+    <string name="browse_namespaced">Namespaced</string>
+    <string name="browse_cluster_scoped">Cluster</string>
     <string name="label_recent">Recent</string>
     <string name="browse_no_matches_body">No kind matches the current search and filters.</string>
     <string name="action_clear_filters">Clear filters</string>
     <string name="browse_scope_all">All</string>
     <string name="browse_groups">Groups</string>
     <string name="browse_groups_count" formatted="false">Groups · %1$d</string>
-    <string name="browse_group_kinds" formatted="false">%1$d kinds</string>
     <string name="browse_namespace_body">The namespace a resource list opens in. Cluster-scoped kinds ignore it.</string>
-    <string name="browse_namespace_hint" formatted="false">%1$d namespaces</string>
     <string name="label_api_groups">API groups</string>
 
     <!-- Resource list -->
     <string name="list_search_hint">Filter by name</string>
     <string name="list_selector_hint">app=nginx,tier=web</string>
-    <string name="list_all">All</string>
     <string name="list_empty_title">No objects</string>
     <string name="list_empty_body">This resource type exists in the cluster but has no objects in the current scope.</string>
     <string name="list_forbidden_title">Access denied</string>
@@ -328,7 +322,7 @@
     <string name="terminal_closed_body">The exec session ended. Reconnect to open a new shell in this pod.</string>
     <string name="terminal_banner">Connected. Commands run inside the container.</string>
     <string name="terminal_waiting">Waiting for output…</string>
-    <string name="terminal_closed_hint">Nothing came back. Some container images (distroless or scratch, for example) ship no shell at the requested path — try another shell under Stream options and reconnect. The API server said:</string>
+    <string name="terminal_closed_hint">Nothing came back. Some container images (distroless or scratch, for example) ship no shell at the requested path — try another shell under Terminal options and reconnect.</string>
 
     <!-- Port forward -->
     <string name="pf_title" formatted="false">Port-forward · %1$s</string>
@@ -342,7 +336,6 @@
     <string name="pf_hint" formatted="false">127.0.0.1:%1$d</string>
 
     <!-- Helm -->
-    <string name="helm_title">Helm</string>
     <string name="helm_empty_title">No Helm releases</string>
     <string name="helm_empty_body">Release secrets (owner=helm) and Tiller config maps were searched in the selected namespaces.</string>
     <string name="helm_release_title" formatted="false">%1$s/%2$s</string>
@@ -350,11 +343,9 @@
     <string name="helm_uninstall_delete_resources">Also delete the Kubernetes resources created by this release</string>
     <string name="helm_uninstall_warning">Helm hooks are not re-run and the release history is erased. Deletion follows the newest revision manifest.</string>
     <string name="helm_uninstalled" formatted="false">Uninstalled %1$s</string>
-    <string name="helm_uninstall_problems" formatted="false">Uninstall finished with %1$d problems</string>
     <string name="helm_manifest_empty">This revision stored no manifest.</string>
     <string name="helm_notes_empty">This revision stored no notes.</string>
     <string name="helm_not_found">Release not found in this namespace.</string>
-    <string name="helm_entries">Resources in this revision</string>
     <string name="helm_values_empty">No values recorded.</string>
 
     <!-- Flux -->
@@ -383,8 +374,6 @@
     <string name="events_title">Events</string>
     <string name="events_empty_title">No events</string>
     <string name="events_empty_body">The API server returned no recent events in this scope.</string>
-    <string name="events_warning">Warning</string>
-    <string name="events_normal">Normal</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -397,7 +386,7 @@
     <string name="settings_discovery_reloaded">Discovery reloaded</string>
     <string name="settings_forget_title" formatted="false">Remove %1$s?</string>
     <string name="settings_forget_body">Removes the stored credentials and cached discovery for this cluster from this device.</string>
-    <string name="settings_about_body">Cluster credentials are encrypted with an AES-GCM key held in the Android Keystore and never leave this device except as Authorization headers to the API server you configured.</string>
+    <string name="settings_about_body">Cluster credentials are encrypted with an AES-GCM key held in the Android Keystore and never leave this device except as Authorization headers to the API server you configured. A cloud provider credential is sent only to that provider, to get the token for its cluster.</string>
     <string name="settings_diagnostics">Diagnostics</string>
     <string name="settings_api_groups" formatted="false">%1$d API groups · %2$d resource kinds</string>
     <string name="settings_namespaces" formatted="false">%1$d namespaces visible</string>
@@ -447,7 +436,6 @@
     <string name="detail_conditions_empty">No conditions reported.</string>
     <string name="detail_containers_tab">Containers</string>
     <string name="catalog_sections">Resource kinds</string>
-    <string name="helm_all_namespaces">All releases</string>
     <string name="argo_autosync">Auto-sync</string>
     <string name="common_tab">Common</string>
     <string name="flux_sources_short">Sources</string>

@@ -34,11 +34,14 @@ object DigitalOceanBackend : CloudBackend {
     internal const val MAX_PAGES = 25
 
     /**
-     * How long a token is trusted when the answer does not say when it ends: one hour. The API
-     * documents seven days for a call without `expiry_seconds`, so an hour only costs an earlier
-     * replacement and never sends a token past its real end.
+     * How long a token is asked to live: one hour. Left out, the API documents seven days, and
+     * since tokens are kept in memory only, every start of the app would leave another week-long
+     * token behind. `doctl` does leave it out; it also caches the answer on disk, which this does not.
      */
-    private const val ASSUMED_LIFETIME_MS = 3_600_000L
+    private const val TOKEN_LIFETIME_SECONDS = 3_600L
+
+    /** How long a token is trusted when the answer does not say when it ends: what was asked for. */
+    private const val ASSUMED_LIFETIME_MS = TOKEN_LIFETIME_SECONDS * 1000L
 
     /**
      * `GET /v2/kubernetes/clusters?page=N&per_page=200`, page after page while the answer carries
@@ -64,9 +67,9 @@ object DigitalOceanBackend : CloudBackend {
     }
 
     /**
-     * `GET /v2/kubernetes/clusters/{cluster_id}/credentials`, the call
-     * `doctl kubernetes cluster kubeconfig exec-credential` makes, and like it without
-     * `expiry_seconds`. The answer's `token` is the bearer and `expires_at` its end.
+     * `GET /v2/kubernetes/clusters/{cluster_id}/credentials?expiry_seconds=3600`, the call
+     * `doctl kubernetes cluster kubeconfig exec-credential` makes, with a shorter life asked for.
+     * The answer's `token` is the bearer and `expires_at` its end.
      */
     override fun token(auth: CloudAuth, http: CloudHttp): CloudToken {
         val credentials = credentials(auth, http)
@@ -107,7 +110,11 @@ object DigitalOceanBackend : CloudBackend {
 
     private fun credentials(auth: CloudAuth, http: CloudHttp): JsonObject {
         val apiToken = apiToken(auth, forCluster = true)
-        val url = clustersUrl(http).addPathSegment(auth.clusterId.trim()).addPathSegment("credentials").build()
+        val url = clustersUrl(http)
+            .addPathSegment(auth.clusterId.trim())
+            .addPathSegment("credentials")
+            .addQueryParameter("expiry_seconds", TOKEN_LIFETIME_SECONDS.toString())
+            .build()
         return ask(http, url, apiToken)
     }
 
