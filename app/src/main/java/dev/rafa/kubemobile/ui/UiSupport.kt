@@ -44,6 +44,7 @@ val ClusterProfile.hostPort: String
 /** A one-word auth badge; the full `AuthKind.label` is still used on the detail/settings screens. */
 val AuthKind.shortLabel: String
     get() = when (this) {
+        AuthKind.CLOUD -> "Cloud"
         AuthKind.CLIENT_CERT -> "Cert"
         AuthKind.TOKEN -> "Token"
         AuthKind.BASIC -> "Basic"

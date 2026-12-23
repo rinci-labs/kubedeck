@@ -21,14 +21,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -47,11 +48,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -73,8 +71,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import dev.rafa.kubemobile.R
@@ -101,8 +97,6 @@ import dev.rafa.kubemobile.ui.components.EmptyState
 import dev.rafa.kubemobile.ui.components.BottomBarScreen
 import dev.rafa.kubemobile.ui.components.InfoChip
 import dev.rafa.kubemobile.ui.components.ErrorState
-import dev.rafa.kubemobile.ui.components.MenuAction
-import dev.rafa.kubemobile.ui.components.OverflowMenu
 import dev.rafa.kubemobile.ui.components.SecondaryText
 import dev.rafa.kubemobile.ui.components.SectionHeader
 import dev.rafa.kubemobile.ui.components.TextFieldRow
@@ -118,14 +112,20 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
     val activeId by vm.activeId.collectAsStateWithLifecycle()
     val connectState by vm.connect.collectAsStateWithLifecycle()
     val importState by vm.import.collectAsStateWithLifecycle()
+    val cloudState by vm.cloud.collectAsStateWithLifecycle()
+    val credentialState by vm.credential.collectAsStateWithLifecycle()
     val sessionState by app.sessionState.collectAsStateWithLifecycle()
+    val resources = androidx.compose.ui.platform.LocalResources.current
 
     val liveSession = sessionState as? SessionState.Ready
     val connectingSession = sessionState as? SessionState.Connecting
     val failedSession = sessionState as? SessionState.Failed
 
+    var addOpen by remember { mutableStateOf(false) }
     var manualOpen by remember { mutableStateOf(false) }
     var importOpen by remember { mutableStateOf(false) }
+    var cloudOpen by remember { mutableStateOf(false) }
+    var credentialTarget by remember { mutableStateOf<ClusterProfile?>(null) }
     var pendingDelete by remember { mutableStateOf<ClusterProfile?>(null) }
     var namespaceTarget by remember { mutableStateOf<ClusterProfile?>(null) }
     var actionSheetTarget by remember { mutableStateOf<ClusterProfile?>(null) }
@@ -133,6 +133,22 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
     // A cluster tap lands on its own summary — identity, live counts, usage and what is wrong —
     // not the full catalog, which the bottom-bar Browse destination owns.
     val openSummary = { id: String -> navController.navigate(Routes.clusterSummary(id)) }
+    // A cluster that came from a kubeconfig naming `doctl`, `aws` and the like has nothing to
+    // sign in with yet. Asking for the credential is more use than a connection that must fail.
+    val connect = { profile: ClusterProfile ->
+        when {
+            profile.needsCloudSecret -> credentialTarget = profile
+            liveSession?.session?.profile?.id == profile.id -> openSummary(profile.id)
+            else -> vm.connect(
+                profile = profile,
+                onConnected = {
+                    // Belt and braces: never leave this screen unless a session for this profile
+                    // actually exists, so a tap can never look like a silent no-op.
+                    if (app.session?.profile?.id == profile.id) openSummary(profile.id)
+                },
+            )
+        }
+    }
     // Two kubeconfigs for the same cluster routinely share a context name. Where that happens the
     // headline carries `host:port` so the rows are never ambiguous, even for profiles that were
     // stored before import-time disambiguation existed.
@@ -165,19 +181,13 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
                 },
                 scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
                 actions = {
-                    // With no clusters the empty state already offers both actions as full
-                    // buttons; repeating them as icons here would only add noise.
+                    // With no clusters the empty state already offers the same action as a full
+                    // button; repeating it as an icon here would only add noise.
                     if (profiles.isEmpty()) return@TopAppBar
-                    IconButton(onClick = { importOpen = true }) {
-                        Icon(
-                            imageVector = Icons.Filled.Upload,
-                            contentDescription = stringResource(R.string.action_import_kubeconfig),
-                        )
-                    }
-                    IconButton(onClick = { manualOpen = true }) {
+                    IconButton(onClick = { addOpen = true }) {
                         Icon(
                             imageVector = Icons.Filled.Add,
-                            contentDescription = stringResource(R.string.clusters_add_title),
+                            contentDescription = stringResource(R.string.clusters_add_action),
                         )
                     }
                 },
@@ -190,10 +200,8 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
                     title = stringResource(R.string.clusters_empty_title),
                     body = stringResource(R.string.clusters_empty_body),
                     icon = { IconTile(icon = Icons.Outlined.Dns, size = 56.dp) },
-                    actionLabel = stringResource(R.string.action_import_kubeconfig),
-                    onAction = { importOpen = true },
-                    secondaryActionLabel = stringResource(R.string.clusters_add_title),
-                    onSecondaryAction = { manualOpen = true },
+                    actionLabel = stringResource(R.string.clusters_add_action),
+                    onAction = { addOpen = true },
                 )
             } else {
                 LazyColumn(
@@ -215,53 +223,92 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
                             isConnecting = (connectState as? ConnectState.Connecting)?.profileId == profile.id ||
                                 connectingSession?.profile?.id == profile.id,
                             error = error,
-                            onConnect = {
-                                if (liveSession?.session?.profile?.id == profile.id) {
-                                    openSummary(profile.id)
-                                } else {
-                                    vm.connect(
-                                        profile = profile,
-                                        onConnected = {
-                                            // Belt and braces: never leave this screen unless a
-                                            // session for this profile actually exists, so a tap
-                                            // can never look like a silent no-op.
-                                            if (app.session?.profile?.id == profile.id) {
-                                                openSummary(profile.id)
-                                            }
-                                        },
-                                    )
-                                }
-                            },
-                            onLongPress = { actionSheetTarget = profile },
-                            onSetActive = { vm.setActive(profile) },
-                            onEditNamespace = { namespaceTarget = profile },
-                            onDuplicate = { vm.duplicate(profile) },
-                            onDelete = { pendingDelete = profile },
+                            onConnect = { connect(profile) },
+                            onMore = { actionSheetTarget = profile },
                         )
-                    }
-                    item {
-                        // Both ways in stay one tap away once the list has rows, side by side.
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = Spacing.ScreenPadding, vertical = Spacing.ContentInset),
-                        ) {
-                            OutlinedButton(onClick = { importOpen = true }, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(Spacing.ItemGap))
-                                Text(stringResource(R.string.action_import_kubeconfig), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            OutlinedButton(onClick = { manualOpen = true }, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(Spacing.ItemGap))
-                                Text(stringResource(R.string.clusters_add_title), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
                     }
                 }
             }
         }
+    }
+
+    if (addOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { addOpen = false },
+            sheetState = rememberModalBottomSheetState(),
+        ) {
+            Column(Modifier.padding(bottom = Spacing.SheetPadding)) {
+                Text(
+                    text = stringResource(R.string.clusters_add_sheet_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(horizontal = Spacing.SheetPadding),
+                )
+                Spacer(Modifier.size(Spacing.ItemGap))
+                SheetRow(
+                    label = stringResource(R.string.action_import_kubeconfig),
+                    icon = Icons.Filled.FileOpen,
+                    subtitle = stringResource(R.string.clusters_add_import_hint),
+                ) {
+                    addOpen = false
+                    importOpen = true
+                }
+                SheetRow(
+                    label = stringResource(R.string.clusters_add_cloud),
+                    icon = Icons.Filled.Cloud,
+                    subtitle = stringResource(R.string.clusters_add_cloud_hint),
+                ) {
+                    addOpen = false
+                    cloudOpen = true
+                }
+                SheetRow(
+                    label = stringResource(R.string.clusters_add_title),
+                    icon = Icons.Filled.Edit,
+                    subtitle = stringResource(R.string.clusters_add_manual_hint),
+                ) {
+                    addOpen = false
+                    manualOpen = true
+                }
+            }
+        }
+    }
+
+    if (cloudOpen) {
+        CloudClustersDialog(
+            state = cloudState,
+            onFind = vm::findCloudClusters,
+            onToggle = vm::toggleCloudCluster,
+            onChangeCredential = vm::resetCloud,
+            onAdd = {
+                vm.addCloudClusters { count ->
+                    cloudOpen = false
+                    app.notify(resources.getQuantityString(R.plurals.clusters_added, count, count))
+                }
+            },
+            onReadFile = vm::readText,
+            onDismiss = {
+                cloudOpen = false
+                vm.resetCloud()
+            },
+        )
+    }
+
+    credentialTarget?.let { profile ->
+        CloudCredentialDialog(
+            profile = profile,
+            othersWaiting = remember(profile.id, profiles) { vm.waitingForSameCredential(profile).size },
+            state = credentialState,
+            onSave = { entered, alsoOthers ->
+                vm.saveCloudCredential(profile, entered, alsoOthers) { count ->
+                    credentialTarget = null
+                    app.notify(resources.getQuantityString(R.plurals.cloud_credential_saved, count, count))
+                }
+            },
+            onReadFile = vm::readText,
+            onDismiss = {
+                credentialTarget = null
+                vm.resetCredential()
+            },
+        )
     }
 
     if (importOpen) {
@@ -284,7 +331,7 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
             onSelectNone = { vm.setAllCandidates(false) },
             onConfirm = {
                 vm.confirmImport { count ->
-                    app.notify(app.getApplication<android.app.Application>().getString(R.string.clusters_saved, count))
+                    app.notify(resources.getQuantityString(R.plurals.clusters_added, count, count))
                     importOpen = false
                 }
             },
@@ -296,12 +343,15 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
     }
 
     if (manualOpen) {
+        var saveError by remember { mutableStateOf<String?>(null) }
         ManualClusterDialog(
+            error = saveError,
             onDismiss = { manualOpen = false },
             onSave = { profile ->
-                vm.addManual(profile) {
+                saveError = null
+                vm.addManual(profile, onFailed = { saveError = it }) {
                     manualOpen = false
-                    app.notify(app.getApplication<android.app.Application>().getString(R.string.clusters_updated))
+                    app.notify(resources.getQuantityString(R.plurals.clusters_added, 1, 1))
                 }
             },
         )
@@ -320,7 +370,7 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
                     },
                 ) {
                     Text(
-                        text = stringResource(R.string.action_delete),
+                        text = stringResource(R.string.action_remove_cluster),
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -367,11 +417,25 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
                 Spacer(Modifier.size(Spacing.ItemGap))
                 SheetRow(stringResource(R.string.action_connect), Icons.Filled.Dns) {
                     actionSheetTarget = null
-                    vm.connect(profile) { openSummary(profile.id) }
+                    connect(profile)
                 }
-                SheetRow(stringResource(R.string.action_set_active), Icons.Filled.Star) {
-                    actionSheetTarget = null
-                    vm.setActive(profile)
+                if (!profile.needsCloudSecret) {
+                    SheetRow(stringResource(R.string.action_set_active), Icons.Filled.Star) {
+                        actionSheetTarget = null
+                        vm.setActive(profile)
+                    }
+                }
+                profile.cloud?.let { cloud ->
+                    SheetRow(
+                        label = stringResource(
+                            if (cloud.hasSecret) R.string.cloud_update_credential else R.string.cloud_add_credential,
+                        ),
+                        icon = Icons.Filled.Key,
+                        subtitle = cloud.provider.label,
+                    ) {
+                        actionSheetTarget = null
+                        credentialTarget = profile
+                    }
                 }
                 SheetRow(
                     label = stringResource(R.string.action_edit_namespace),
@@ -386,7 +450,7 @@ fun ClustersScreen(app: AppViewModel, navController: NavController) {
                     vm.duplicate(profile)
                 }
                 SheetRow(
-                    label = stringResource(R.string.action_delete),
+                    label = stringResource(R.string.action_remove_cluster),
                     icon = Icons.Filled.Delete,
                     destructive = true,
                     onClick = {
@@ -439,11 +503,7 @@ private fun ClusterRow(
     isConnecting: Boolean,
     error: UiError?,
     onConnect: () -> Unit,
-    onLongPress: () -> Unit,
-    onSetActive: () -> Unit,
-    onEditNamespace: () -> Unit,
-    onDuplicate: () -> Unit,
-    onDelete: () -> Unit,
+    onMore: () -> Unit,
 ) {
     val tone = when {
         isConnecting -> ResourceHealth.Tone.PROGRESS
@@ -453,7 +513,7 @@ private fun ClusterRow(
     }
     RowCard(
         onClick = onConnect,
-        onLongClick = onLongPress,
+        onLongClick = onMore,
         enabled = !isConnecting,
         highlighted = isActive,
     ) {
@@ -476,13 +536,13 @@ private fun ClusterRow(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = profile.name,
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (nameSuffix != null) {
-                            Spacer(Modifier.size(6.dp))
+                            Spacer(Modifier.size(Spacing.ItemGap))
                             Text(
                                 text = nameSuffix,
                                 style = MaterialTheme.typography.labelSmall,
@@ -500,25 +560,20 @@ private fun ClusterRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                OverflowMenu(
-                    actions = listOf(
-                        MenuAction(stringResource(R.string.action_connect), onConnect, leadingIcon = Icons.Filled.Dns),
-                        MenuAction(stringResource(R.string.action_set_active), onSetActive, leadingIcon = Icons.Filled.Star),
-                        MenuAction(stringResource(R.string.action_edit_namespace), onEditNamespace, leadingIcon = Icons.Filled.Edit),
-                        MenuAction(stringResource(R.string.action_duplicate), onDuplicate, leadingIcon = Icons.Filled.ContentCopy),
-                        MenuAction(
-                            label = stringResource(R.string.action_delete),
-                            onClick = onDelete,
-                            destructive = true,
-                            leadingIcon = Icons.Filled.Delete,
-                        ),
-                    ),
-                )
+                // The dots and a long press open the same sheet, so there is one list of actions.
+                IconButton(onClick = onMore) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = stringResource(R.string.action_more),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             Spacer(Modifier.size(Spacing.ChipPadding))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // Wraps: with a state, a sign-in and two cautions the chips do not fit one line.
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
+                verticalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
                 modifier = Modifier.padding(end = Spacing.CardPadding),
             ) {
                 InfoChip(
@@ -530,14 +585,21 @@ private fun ClusterRow(
                     },
                     tone = tone,
                 )
-                InfoChip(profile.authKind.shortLabel)
+                InfoChip(profile.cloud?.provider?.shortLabel ?: profile.authKind.shortLabel)
+                if (profile.needsCloudSecret) {
+                    InfoChip(
+                        label = stringResource(R.string.cloud_needs_credential),
+                        tone = ResourceHealth.Tone.WARN,
+                    )
+                }
                 if (profile.insecureSkipTlsVerify) {
                     InfoChip(
                         label = stringResource(R.string.settings_tls_insecure),
                         tone = ResourceHealth.Tone.WARN,
                     )
                 }
-                if (profile.execCommand != null || profile.authProvider != null) {
+                // A sign-in program KubeDeck stands in for is not a caution; one it cannot is.
+                if (profile.cloud == null && (profile.execCommand != null || profile.authProvider != null)) {
                     InfoChip(
                         label = stringResource(R.string.label_warnings),
                         tone = ResourceHealth.Tone.WARN,
@@ -689,10 +751,15 @@ private fun ImportSheet(
 
                     if (state.warnings.isNotEmpty()) {
                         Spacer(Modifier.size(Spacing.ChipPadding))
-                        SectionHeader(stringResource(R.string.label_warnings))
+                        Text(
+                            text = stringResource(R.string.label_warnings),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
                         state.warnings.forEach { warning ->
+                            // The sheet already insets its content; a second inset here would
+                            // leave the notes hanging to the right of everything else.
                             Row(
-                                Modifier.padding(horizontal = Spacing.SheetPadding, vertical = Spacing.RowVertical),
+                                Modifier.padding(vertical = Spacing.RowVertical),
                                 verticalAlignment = Alignment.Top,
                             ) {
                                 Text("• ", color = MaterialTheme.colorScheme.error)
@@ -713,7 +780,7 @@ private fun ImportSheet(
                             enabled = selectedCount > 0,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(stringResource(R.string.clusters_import_confirm, selectedCount))
+                            Text(pluralStringResource(R.plurals.clusters_add_count, selectedCount, selectedCount))
                         }
                     }
                 }
@@ -731,6 +798,7 @@ private fun ImportSheet(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ManualClusterDialog(
+    error: String?,
     onDismiss: () -> Unit,
     onSave: (ClusterProfile) -> Unit,
 ) {
@@ -745,6 +813,10 @@ private fun ManualClusterDialog(
     var key by remember { mutableStateOf("") }
     var ca by remember { mutableStateOf("") }
     var insecure by remember { mutableStateOf(false) }
+
+    // "Required" is said once a field was visited and left empty, not on a form nobody touched.
+    var nameTouched by remember { mutableStateOf(false) }
+    var serverTouched by remember { mutableStateOf(false) }
 
     val valid = name.isNotBlank() && server.isNotBlank()
 
@@ -764,49 +836,48 @@ private fun ManualClusterDialog(
         createdAt = System.currentTimeMillis(),
     )
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    FullScreenForm(
+        title = stringResource(R.string.clusters_add_title),
+        onDismiss = onDismiss,
+        actions = {
+            TextButton(onClick = { onSave(build()) }, enabled = valid) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
     ) {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            Scaffold(
-                topBar = {
-                    TopAppBar(
-                        title = { Text(stringResource(R.string.clusters_add_title)) },
-                        navigationIcon = {
-                            IconButton(onClick = onDismiss) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = stringResource(R.string.action_cancel),
-                                )
-                            }
+                    if (error != null) {
+                        InlineBanner(title = stringResource(R.string.clusters_save_failed), message = error)
+                        Spacer(Modifier.size(Spacing.ChipPadding))
+                    }
+                    TextFieldRow(
+                        value = name,
+                        onValueChange = {
+                            name = it
+                            nameTouched = true
                         },
-                        actions = {
-                            TextButton(onClick = { onSave(build()) }, enabled = valid) {
-                                Text(stringResource(R.string.action_save))
-                            }
-                        },
+                        label = stringResource(R.string.clusters_field_name),
+                        isError = nameTouched && name.isBlank(),
                     )
-                },
-            ) { padding ->
-                Column(
-                    Modifier
-                        .padding(padding)
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = Spacing.SheetPadding)
-                        .padding(bottom = 48.dp),
-                ) {
-                    Spacer(Modifier.size(Spacing.ItemGap))
-                    TextFieldRow(name, { name = it }, stringResource(R.string.clusters_field_name))
                     Spacer(Modifier.size(Spacing.ItemGap))
                     TextFieldRow(
                         value = server,
-                        onValueChange = { server = it },
+                        onValueChange = {
+                            server = it
+                            serverTouched = true
+                        },
                         label = stringResource(R.string.clusters_field_server),
                         keyboardType = KeyboardType.Uri,
                         placeholder = "https://10.0.0.1:6443",
+                        isError = serverTouched && server.isBlank(),
                     )
+                    if ((nameTouched && name.isBlank()) || (serverTouched && server.isBlank())) {
+                        Spacer(Modifier.size(Spacing.TightGap))
+                        Text(
+                            text = stringResource(R.string.clusters_invalid),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     Spacer(Modifier.size(Spacing.ItemGap))
                     TextFieldRow(
                         value = namespace,
@@ -825,7 +896,8 @@ private fun ManualClusterDialog(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
                         verticalArrangement = Arrangement.spacedBy(Spacing.ItemGap),
                     ) {
-                        AuthKind.entries.forEach { kind ->
+                        // A managed cluster is added through its provider, not typed in here.
+                        AuthKind.entries.filter { it != AuthKind.CLOUD }.forEach { kind ->
                             FilterChip(
                                 selected = authKind == kind,
                                 onClick = { authKind = kind },
@@ -855,11 +927,7 @@ private fun ManualClusterDialog(
                         AuthKind.BASIC -> {
                             TextFieldRow(username, { username = it }, stringResource(R.string.clusters_field_username))
                             Spacer(Modifier.size(Spacing.ItemGap))
-                            TextFieldRow(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = stringResource(R.string.clusters_field_password),
-                            )
+                            SecretField(password, { password = it }, stringResource(R.string.clusters_field_password))
                         }
 
                         AuthKind.CLIENT_CERT -> {
@@ -868,7 +936,7 @@ private fun ManualClusterDialog(
                             PemField(key, { key = it }, stringResource(R.string.clusters_field_key))
                         }
 
-                        AuthKind.NONE -> Unit
+                        AuthKind.NONE, AuthKind.CLOUD -> Unit
                     }
 
                     Spacer(Modifier.size(Spacing.SectionGap))
@@ -885,26 +953,6 @@ private fun ManualClusterDialog(
 
                     Spacer(Modifier.size(Spacing.ItemGap))
                     PemField(ca, { ca = it }, stringResource(R.string.clusters_field_ca))
-
-                    if (!valid) {
-                        Spacer(Modifier.size(Spacing.ChipPadding))
-                        Text(
-                            text = stringResource(R.string.clusters_invalid),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Spacer(Modifier.size(Spacing.SectionGap))
-                    Button(
-                        onClick = { onSave(build()) },
-                        enabled = valid,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.clusters_save))
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -913,7 +961,7 @@ private fun authKindLabel(kind: AuthKind): String = when (kind) {
     AuthKind.CLIENT_CERT -> stringResource(R.string.clusters_auth_client_cert)
     AuthKind.TOKEN -> stringResource(R.string.clusters_auth_token)
     AuthKind.BASIC -> stringResource(R.string.clusters_auth_basic)
-    AuthKind.NONE -> kind.label
+    AuthKind.NONE, AuthKind.CLOUD -> kind.label
 }
 
 @Composable

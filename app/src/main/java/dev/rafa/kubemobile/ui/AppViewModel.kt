@@ -17,6 +17,7 @@ import dev.rafa.kubemobile.config.ClusterProfile
 import dev.rafa.kubemobile.data.ClusterSession
 import dev.rafa.kubemobile.data.ClusterStore
 import dev.rafa.kubemobile.data.KubeRepository
+import dev.rafa.kubemobile.k8s.cloud.CloudTokens
 import dev.rafa.kubemobile.k8s.ApiCatalog
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -277,6 +278,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching {
                 repository.invalidate(profile.id)
+                CloudTokens.forget(profile.id)
                 store.remove(profile.id)
                 if (session?.profile?.id == profile.id) disconnect()
             }.onSuccess { onDone(profile.name) }
@@ -286,6 +288,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun removeProfile(id: String) {
         repository.invalidate(id)
+        CloudTokens.forget(id)
         store.remove(id)
         if (session?.profile?.id == id) disconnect()
     }

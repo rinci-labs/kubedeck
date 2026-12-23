@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Adding a cluster: one entry point, three ways in. -->
+    <string name="clusters_add_action">Add cluster</string>
+    <string name="clusters_add_sheet_title">Add a cluster</string>
+    <string name="clusters_add_import_hint">A file or pasted text. Every context in it is listed.</string>
+    <string name="clusters_add_cloud">From a cloud provider</string>
+    <string name="clusters_add_cloud_hint">DigitalOcean, Amazon EKS, Google GKE or Azure AKS</string>
+    <string name="clusters_add_manual_hint">Type the server address and a credential.</string>
+    <string name="clusters_save_failed">Could not save the cluster</string>
+    <plurals name="clusters_add_count">
+        <item quantity="one">Add %1$d cluster</item>
+        <item quantity="other">Add %1$d clusters</item>
+    </plurals>
+    <plurals name="clusters_added">
+        <item quantity="one">Added %1$d cluster</item>
+        <item quantity="other">Added %1$d clusters</item>
+    </plurals>
+
+    <!-- Managed clusters: KubeDeck asks the provider for the token a kubeconfig would run a program for. -->
+    <string name="cloud_add_title">Add from a cloud provider</string>
+    <string name="cloud_find">Find clusters</string>
+    <string name="cloud_find_failed">Could not list the clusters</string>
+    <string name="cloud_add_failed">Could not add the clusters</string>
+    <string name="cloud_change_credential">Change credential</string>
+    <string name="cloud_none">This credential cannot see any cluster.</string>
+    <string name="cloud_none_in_region">This credential cannot see any cluster in %1$s. Amazon lists clusters one region at a time.</string>
+    <string name="cloud_already_added">Added</string>
+    <string name="cloud_no_endpoint">%1$s has no address yet. Try again once it has finished being created.</string>
+    <plurals name="cloud_found">
+        <item quantity="one">%1$d cluster on %2$s</item>
+        <item quantity="other">%1$d clusters on %2$s</item>
+    </plurals>
+
+    <string name="cloud_needs_credential">Needs credential</string>
+    <string name="cloud_add_credential">Add credential</string>
+    <string name="cloud_update_credential">Update credential</string>
+    <string name="cloud_credential_title">%1$s credential</string>
+    <string name="cloud_credential_body">The kubeconfig for %1$s signs in by running %2$s, which a phone cannot do. KubeDeck asks the provider for the token itself and needs your credential for that. It is stored encrypted on this device and sent only to the provider.</string>
+    <string name="cloud_credential_failed">The credential did not work</string>
+    <string name="cloud_credential_save">Save credential</string>
+    <plurals name="cloud_credential_others">
+        <item quantity="one">Also use it for %1$d other %2$s cluster that needs one</item>
+        <item quantity="other">Also use it for %1$d other %2$s clusters that need one</item>
+    </plurals>
+    <plurals name="cloud_credential_saved">
+        <item quantity="one">Credential saved for %1$d cluster</item>
+        <item quantity="other">Credential saved for %1$d clusters</item>
+    </plurals>
+
+    <string name="cloud_field_api_token">API token</string>
+    <string name="cloud_field_access_key">Access key ID</string>
+    <string name="cloud_field_secret_key">Secret access key</string>
+    <string name="cloud_field_session_token">Session token (optional)</string>
+    <string name="cloud_field_region">Region</string>
+    <string name="cloud_field_service_account">Service account key (JSON)</string>
+    <string name="cloud_key_file">Choose key file</string>
+    <string name="cloud_field_project">Project ID (optional)</string>
+    <string name="cloud_field_tenant">Tenant ID</string>
+    <string name="cloud_field_client_id">Client ID</string>
+    <string name="cloud_field_client_secret">Client secret</string>
+    <string name="cloud_field_subscription">Subscription ID (optional)</string>
+
+    <string name="cloud_hint_digitalocean">A personal access token with read access, or the custom scopes kubernetes:read and kubernetes:access_cluster. The same token signs in to every cluster it can see.</string>
+    <string name="cloud_hint_aws">An IAM access key. It must be allowed to list and describe EKS clusters in this region, and the cluster must grant that identity access.</string>
+    <string name="cloud_hint_google">The JSON key of a service account that can view the project\'s GKE clusters. Leave the project empty to use the key\'s own.</string>
+    <string name="cloud_hint_azure">An app registration with a client secret, for a cluster that signs in with Microsoft Entra ID. Leave the subscription empty to search every one it can see.</string>
+
+    <string name="action_show_secret">Show</string>
+    <string name="action_hide_secret">Hide</string>
+
+    <string name="label_source_kubeconfig">Kubeconfig</string>
+    <string name="label_source_cloud">Cloud provider</string>
+    <string name="label_tls_server_name">TLS server name</string>
+    <string name="label_proxy">Proxy</string>
+    <string name="settings_cloud_needs_credential">This cluster signs in through %1$s. Add your credential from the Clusters tab to connect.</string>
+</resources>

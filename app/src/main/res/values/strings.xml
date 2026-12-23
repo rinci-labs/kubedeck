@@ -33,7 +33,7 @@
     <string name="action_none">None</string>
     <string name="action_previous">Previous</string>
     <string name="action_reload_discovery">Reload discovery</string>
-    <string name="action_forget_cluster">Forget cluster</string>
+    <string name="action_remove_cluster">Remove cluster</string>
     <string name="action_set_active">Set as active</string>
     <string name="action_edit_namespace">Edit namespace</string>
     <string name="action_connect">Connect</string>
@@ -176,7 +176,7 @@
     <!-- Clusters -->
     <string name="clusters_title">Clusters</string>
     <string name="clusters_empty_title">No clusters yet</string>
-    <string name="clusters_empty_body">Import a kubeconfig file, paste a kubeconfig, or add a cluster manually. One kubeconfig with several contexts gives you several switchable clusters.</string>
+    <string name="clusters_empty_body">Import a kubeconfig, sign in to a cloud provider, or type a cluster in. One kubeconfig with several contexts gives you several switchable clusters.</string>
     <string name="clusters_active">Active</string>
     <string name="clusters_state_connected">Connected</string>
     <string name="clusters_state_idle">Not connected</string>
@@ -188,11 +188,10 @@
     <string name="clusters_import_hint">kubeconfig YAML</string>
     <string name="clusters_import_parse">Parse</string>
     <string name="clusters_import_select">Select the contexts to import</string>
-    <string name="clusters_import_confirm" formatted="false">Import %1$d clusters</string>
     <string name="clusters_import_failed">Could not read the kubeconfig</string>
     <string name="clusters_import_none">No contexts selected</string>
     <string name="clusters_read_failed">Could not read the selected file</string>
-    <string name="clusters_delete_title" formatted="false">Delete %1$s?</string>
+    <string name="clusters_delete_title" formatted="false">Remove %1$s?</string>
     <string name="clusters_delete_body">The credentials for this cluster are removed from this device. Nothing on the cluster is touched.</string>
     <string name="clusters_namespace_title">Default namespace</string>
     <string name="clusters_namespace_body" formatted="false">Default namespace for %1$s</string>
@@ -211,12 +210,10 @@
     <string name="clusters_auth_basic">Username and password</string>
     <string name="clusters_auth_client_cert">Client certificate</string>
     <string name="clusters_insecure">Skip TLS certificate verification</string>
-    <string name="clusters_save">Save cluster</string>
     <string name="clusters_invalid">Name and server URL are required</string>
     <string name="clusters_duplicate_suffix"> copy</string>
     <string name="clusters_connected" formatted="false">Connected to %1$s</string>
     <string name="clusters_connect_failed" formatted="false">Could not connect to %1$s</string>
-    <string name="clusters_saved" formatted="false">Saved %1$d clusters</string>
     <string name="clusters_updated">Cluster updated</string>
 
     <!-- Browse -->
@@ -254,7 +251,7 @@
     <string name="list_empty_body">This resource type exists in the cluster but has no objects in the current scope.</string>
     <string name="list_forbidden_title">Access denied</string>
     <string name="list_namespace_required">Pick a namespace to list this resource.</string>
-    <string name="list_delete_title" formatted="false">Delete %1$s?</string>
+    <string name="list_delete_title" formatted="false">Remove %1$s?</string>
     <string name="list_delete_body">The object is removed from the cluster. This cannot be undone.</string>
     <string name="list_delete_body_confirm" formatted="false">Type %1$s to confirm the deletion.</string>
     <string name="list_deleted" formatted="false">Deleted %1$s</string>
@@ -398,7 +395,7 @@
     <string name="settings_exec_warning" formatted="false">This kubeconfig uses the exec credential plugin %1$s, which cannot run on Android. Import a static token or certificate instead.</string>
     <string name="settings_provider_warning" formatted="false">This kubeconfig uses the %1$s auth-provider. Only a token stored in the config can be used on Android.</string>
     <string name="settings_discovery_reloaded">Discovery reloaded</string>
-    <string name="settings_forget_title" formatted="false">Forget %1$s?</string>
+    <string name="settings_forget_title" formatted="false">Remove %1$s?</string>
     <string name="settings_forget_body">Removes the stored credentials and cached discovery for this cluster from this device.</string>
     <string name="settings_about_body">Cluster credentials are encrypted with an AES-GCM key held in the Android Keystore and never leave this device except as Authorization headers to the API server you configured.</string>
     <string name="settings_diagnostics">Diagnostics</string>

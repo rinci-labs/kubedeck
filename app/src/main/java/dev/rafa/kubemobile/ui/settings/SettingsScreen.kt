@@ -223,7 +223,11 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
         }
     }
 
+    // Without a live session this must still be the cluster the user chose, not whichever is
+    // stored first: the switches and "Remove cluster" below act on it.
+    val activeId by app.activeId.collectAsStateWithLifecycle()
     val profile: ClusterProfile? = (sessionState as? SessionState.Ready)?.session?.profile
+        ?: profiles.firstOrNull { it.id == activeId }
         ?: profiles.firstOrNull()
     val session = (sessionState as? SessionState.Ready)?.session
 
@@ -321,18 +325,20 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
                             KeyValueRow(stringResource(R.string.label_name), profile.name, copyable = true)
                             KeyValueRow(stringResource(R.string.label_server), profile.baseUrl, copyable = true)
                             KeyValueRow(stringResource(R.string.label_namespace), profile.displayNamespace)
-                            KeyValueRow(stringResource(R.string.label_auth), profile.authKind.label)
+                            KeyValueRow(stringResource(R.string.label_auth), profile.authLabel)
                             KeyValueRow(
                                 stringResource(R.string.label_context_name),
                                 profile.contextName.orEmpty().ifBlank { "—" },
                             )
                             KeyValueRow(
                                 stringResource(R.string.label_source),
-                                if (profile.source == ClusterProfile.SOURCE_MANUAL) {
-                                    stringResource(R.string.label_manual)
-                                } else {
-                                    ClusterProfile.SOURCE_IMPORT
-                                },
+                                stringResource(
+                                    when (profile.source) {
+                                        ClusterProfile.SOURCE_MANUAL -> R.string.label_manual
+                                        ClusterProfile.SOURCE_CLOUD -> R.string.label_source_cloud
+                                        else -> R.string.label_source_kubeconfig
+                                    },
+                                ),
                             )
                             KeyValueRow(
                                 stringResource(R.string.label_tls),
@@ -343,10 +349,10 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
                                 },
                             )
                             if (profile.tlsServerName != null) {
-                                KeyValueRow("tls-server-name", profile.tlsServerName)
+                                KeyValueRow(stringResource(R.string.label_tls_server_name), profile.tlsServerName)
                             }
                             if (profile.proxyUrl != null) {
-                                KeyValueRow("proxy-url", profile.proxyUrl)
+                                KeyValueRow(stringResource(R.string.label_proxy), profile.proxyUrl)
                             }
                         }
                     }
@@ -380,11 +386,24 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
                         }
                     }
 
-                    profile.execCommand?.let { command ->
-                        item {
-                            WarningCard(
-                                text = stringResource(R.string.settings_exec_warning, command),
-                            )
+                    val cloud = profile.cloud
+                    if (cloud != null) {
+                        // KubeDeck stands in for the sign-in program, so the only thing worth
+                        // saying is when it has nothing to sign in with yet.
+                        if (!cloud.hasSecret) {
+                            item {
+                                WarningCard(
+                                    text = stringResource(R.string.settings_cloud_needs_credential, cloud.provider.label),
+                                )
+                            }
+                        }
+                    } else {
+                        profile.execCommand?.let { command ->
+                            item {
+                                WarningCard(
+                                    text = stringResource(R.string.settings_exec_warning, command),
+                                )
+                            }
                         }
                     }
                     profile.authProvider?.let { provider ->
@@ -437,7 +456,7 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
                                 ),
                             ) {
                                 Text(
-                                    text = stringResource(R.string.action_forget_cluster),
+                                    text = stringResource(R.string.action_remove_cluster),
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             }
@@ -561,7 +580,7 @@ fun SettingsScreen(app: AppViewModel, navController: NavController) {
                     }
                 }) {
                     Text(
-                        text = stringResource(R.string.action_forget_cluster),
+                        text = stringResource(R.string.action_remove_cluster),
                         color = MaterialTheme.colorScheme.error,
                     )
                 }

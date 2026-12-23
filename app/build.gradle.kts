@@ -113,4 +113,8 @@ dependencies {
     implementation("org.yaml:snakeyaml:2.7")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // The parts with no Android in them (kubeconfig reading, the cloud sign-ins) run on the JVM.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.0")
 }
