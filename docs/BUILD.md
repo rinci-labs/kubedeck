@@ -157,6 +157,7 @@ the limitations section of [../README.md](../README.md).
 ```bash
 ./gradlew :app:assembleDebug --stacktrace   # full failure detail
 ./gradlew :app:clean :app:assembleDebug     # clean rebuild
+./gradlew :app:testDebugUnitTest            # JVM unit tests (kubeconfig reading, cloud sign-ins)
 ./gradlew :app:lintDebug                    # lint (abortOnError = false, so findings do not fail the build)
 ./gradlew projects                          # confirm the single :app module
 ```

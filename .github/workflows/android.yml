@@ -6,8 +6,8 @@
 # label to resolve — otherwise the job is never picked up and stays queued.
 # See app.blacksmith.sh and .github/workflows/README.md.
 #
-# This repo has no unit or instrumented test sources, so CI verifies only that
-# the debug and release APKs assemble, then publishes them as artifacts.
+# Runs the JVM unit tests, verifies that the debug and release APKs assemble,
+# then publishes the APKs as artifacts. There are no instrumented tests.
 
 name: Android CI
 
@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   build:
-    name: Assemble debug + release APKs
+    name: Test, then assemble debug + release APKs
     # Blacksmith runner label, verified against the Ubuntu 24.04 x64 "Runner
     # Tags" table at https://docs.blacksmith.sh/blacksmith-runners/overview
     # (and the example on https://docs.blacksmith.sh). 4 vCPU / 16 GB is a
@@ -101,14 +101,14 @@ jobs:
         # ./gradlew (never a bare `gradle`) so the pinned 9.7.1 wrapper is used.
         run: chmod +x ./gradlew
 
-      - name: Build debug and release APKs
+      - name: Test, then build debug and release APKs
         # gradle.properties already enables the configuration cache
         # (org.gradle.configuration-cache=true); passing the flag states CI's
         # intent explicitly. --no-daemon is correct for ephemeral CI runners.
         # --stacktrace only adds output when the build fails.
         run: >-
           ./gradlew --no-daemon --configuration-cache --stacktrace
-          :app:assembleDebug :app:assembleRelease
+          :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 
       - name: Publish APK sizes and SHA-256 to the job summary
         if: always()
