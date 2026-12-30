@@ -9,8 +9,8 @@
     "preview": "astro preview"
   },
   "dependencies": {
-    "@almach/ui": "3.8.5",
     "@astrojs/react": "4.4.1",
+    "@rinci/ui": "1.2.1",
     "astro": "5.14.1",
     "lucide-react": "0.479.0",
     "react": "19.1.0",

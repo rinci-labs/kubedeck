@@ -5,8 +5,8 @@
     "": {
       "name": "kubedeck-site",
       "dependencies": {
-        "@almach/ui": "3.8.5",
         "@astrojs/react": "4.4.1",
+        "@rinci/ui": "1.2.1",
         "astro": "5.14.1",
         "lucide-react": "0.479.0",
         "react": "19.1.0",
@@ -23,10 +23,6 @@
     "rollup": "4.63.6",
   },
   "packages": {
-    "@almach/ui": ["@almach/ui@3.8.5", "", { "dependencies": { "@internationalized/date": "^3.10.0", "@tanstack/react-table": "^8.21.3", "class-variance-authority": "^0.7.1", "cmdk": "^1.1.1", "lucide-react": "^0.479.0", "react-aria-components": "^1.6.0", "recharts": "^3.8.0", "sonner": "^2.0.7", "tailwindcss": "^4.0.6", "tailwindcss-animate": "^1.0.7" }, "peerDependencies": { "@almach/utils": "*", "react": "^18.0.0 || ^19.0.0", "react-dom": "^18.0.0 || ^19.0.0" } }, "sha512-u6vFpVSla+Dihm6vIg8XOgxwzD4WdIc9LWRvc7G66PM+TasG/PAVK15UoTgv3Iu3bviy4UjSRmZxTb0qlozWMw=="],
-
-    "@almach/utils": ["@almach/utils@2.0.0", "", { "dependencies": { "clsx": "^2.1.1", "tailwind-merge": "^3.0.1" } }, "sha512-2Bo4AVyBkRpog5O5AgYemmlPUh++egxSAtoMdYBDjLx0rPZpNw7IrCq/DcCynVsRQxwnb+KpiUiHAcolNRPL4A=="],
-
     "@astrojs/compiler": ["@astrojs/compiler@2.13.1", "", {}, "sha512-f3FN83d2G/v32ipNClRKgYv30onQlMZX1vCeZMjPsMMPl1mDpmbl0+N5BYo4S/ofzqJyS5hvwacEo0CCVDn/Qg=="],
 
     "@astrojs/internal-helpers": ["@astrojs/internal-helpers@0.7.3", "", {}, "sha512-6Pl0bQEIChuW5wqN7jdKrzWfCscW2rG/Cz+fzt4PhSQX2ivBpnhXgFUCs0M3DCYvjYHnPVG2W36X5rmFjZ62sw=="],
@@ -240,6 +236,12 @@
     "@react-types/shared": ["@react-types/shared@3.36.1", "", { "peerDependencies": { "react": "^16.8.0 || ^17.0.0-rc.1 || ^18.0.0 || ^19.0.0-rc.1" } }, "sha512-AzsuD9OfxTOZMMvTRhlN3oHBwOmFN7tDh27LzqmHt4+uOgPhJT7ZM7/kVs/8/o0WxayMUIk3hBmCFRHv1FUoag=="],
 
     "@reduxjs/toolkit": ["@reduxjs/toolkit@2.13.0", "", { "dependencies": { "@standard-schema/spec": "^1.0.0", "@standard-schema/utils": "^0.3.0", "immer": "^11.0.0", "redux": "^5.0.1", "redux-thunk": "^3.1.0", "reselect": "^5.1.0" }, "peerDependencies": { "react": "^16.9.0 || ^17.0.0 || ^18 || ^19", "react-redux": "^7.2.1 || ^8.1.3 || ^9.0.0" }, "optionalPeers": ["react", "react-redux"] }, "sha512-f6jwVRfwW30+tnllz4YcsHHpPYYOE7abcHkyUCovD+P7DyhdAI5prz2Fh/8TLhakjpN+7aIEion1s5L/tvlYlA=="],
+
+    "@rinci/styles": ["@rinci/styles@1.2.1", "", { "dependencies": { "@rinci/utils": "^1.2.1", "class-variance-authority": "^0.7.1", "tailwindcss-animate": "^1.0.7" }, "peerDependencies": { "tailwindcss": "^4.0.0" } }, "sha512-jo5cyz1eR5IgO0Cf1dtH3PTVpunPHY7tFeTcZenI5Hp22N3C2NfOBn70+Jm2p6ETo88ZFtthgE3OzTRTaCiHpw=="],
+
+    "@rinci/ui": ["@rinci/ui@1.2.1", "", { "dependencies": { "@internationalized/date": "^3.10.0", "@rinci/styles": "^1.2.1", "@tanstack/react-table": "^8.21.3", "class-variance-authority": "^0.7.1", "cmdk": "^1.1.1", "lucide-react": "^0.479.0", "react-aria": "^3.48.0", "react-aria-components": "^1.16.0", "recharts": "^3.8.0", "sonner": "^2.0.7", "tailwindcss": "^4.0.6", "tailwindcss-animate": "^1.0.7" }, "peerDependencies": { "@rinci/utils": "^1.2.1", "react": "^18.0.0 || ^19.0.0", "react-dom": "^18.0.0 || ^19.0.0" } }, "sha512-bPqTwb0KNmMqiZVgU38Sj5hpkFYQc8AYCy9Vfc4FSgt+VXcaY9UvgJ00Q+mXnetoLo+Co6SqPnzeSAYYLYbloA=="],
+
+    "@rinci/utils": ["@rinci/utils@1.2.1", "", { "dependencies": { "clsx": "^2.1.1", "tailwind-merge": "^3.0.1" } }, "sha512-mmEg9mZuCDE12LN7mWJtM74gezUNaz5v6CZRiWwGWu+IzyaPuAYTHmRAIJurS2aebbMPxiwaC+8OxUK/IVN1wg=="],
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.0.0-beta.27", "", {}, "sha512-+d0F4MKMCbeVUJwG96uQ4SgAznZNSq93I3V+9NHA4OpvqG8mRCpGdKmK8l/dl02h2CCDHwW2FqilnTyDcAnqjA=="],
 

@@ -1,6 +1,6 @@
-import { Badge } from "@almach/ui/badge"
-import { Card } from "@almach/ui/card"
-import { Progress } from "@almach/ui/progress"
+import { Badge } from "@rinci/ui/badge"
+import { Card } from "@rinci/ui/card"
+import { Progress } from "@rinci/ui/progress"
 import { AlertTriangle, Bell, Boxes, Layers, RefreshCw, Search } from "lucide-react"
 import { useState, type ComponentType } from "react"
 

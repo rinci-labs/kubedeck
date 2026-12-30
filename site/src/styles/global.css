@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@source "../../node_modules/@almach/ui/dist/**/*.js";
+@source "../../node_modules/@rinci/ui/dist/**/*.js";
 
 @font-face {
   font-family: "Geist";
@@ -16,7 +16,7 @@
 }
 
 /* KubeDeck palette, mirrored from app/src/main/java/dev/rafa/kubemobile/ui/Theme.kt.
-   Token names follow @almach/ui so its components theme without overrides. */
+   Token names follow @rinci/ui so its components theme without overrides. */
 :root {
   color-scheme: light;
   --background: #f4f5f3;
